@@ -1,4 +1,4 @@
-// PluginEditor.cpp - CAB-TR
+﻿// PluginEditor.cpp - CAB-TR
 #include "PluginEditor.h"
 #include "InfoContent.h"
 #include <functional>
@@ -13,20 +13,27 @@ using namespace TR;
 //  Timer & display constants
 // ============================================================================
 static constexpr int kCrtTimerHz   = 10;
+static constexpr int kMeterTimerHz = 24;
 static constexpr int kIdleTimerHz  = 4;
 static constexpr float kSilenceDb  = -80.0f;
 
 // ============================================================================
 //  Parameter listener IDs
 // ============================================================================
-static constexpr std::array<const char*, 7> kUiMirrorParamIds {
+static constexpr std::array<const char*, 13> kUiMirrorParamIds {
 	CABTRAudioProcessor::kParamUiPalette,
 	CABTRAudioProcessor::kParamUiFxTail,
+	CABTRAudioProcessor::kParamUiIoFx,
 	CABTRAudioProcessor::kParamUiColor0,
 	CABTRAudioProcessor::kParamUiColor1,
+	CABTRAudioProcessor::kParamUiColor2,
+	CABTRAudioProcessor::kParamUiColor3,
 	CABTRAudioProcessor::kParamEnableA,
 	CABTRAudioProcessor::kParamEnableB,
-	CABTRAudioProcessor::kParamEnableC
+	CABTRAudioProcessor::kParamEnableC,
+	CABTRAudioProcessor::kParamLoaderTypeA,
+	CABTRAudioProcessor::kParamLoaderTypeB,
+	CABTRAudioProcessor::kParamLoaderTypeC
 };
 
 // ============================================================================
@@ -171,44 +178,21 @@ namespace
 		     + " | 1:" + formatExpRatioDisplay (ratio);
 	}
 
-	struct PopupSwatchButton final : public juce::TextButton
+	juce::String formatEnvTooltip (float atkMs, float rlsMs)
 	{
-		std::function<void()> onLeftClick;
-		std::function<void()> onRightClick;
-
-		void clicked() override
+		auto formatEnvTime = [] (float ms)
 		{
-			if (onLeftClick)
-				onLeftClick();
-			else
-				juce::TextButton::clicked();
-		}
+			const float clamped = juce::jlimit (CABTRAudioProcessor::kEnvTimeMin,
+			                                    CABTRAudioProcessor::kEnvTimeMax,
+			                                    ms);
+			if (clamped >= 1000.0f)
+				return juce::String (clamped * 0.001f, 1) + "s";
+			return juce::String (clamped, 1) + "ms";
+		};
 
-		void mouseUp (const juce::MouseEvent& e) override
-		{
-			if (e.mods.isPopupMenu())
-			{
-				if (onRightClick)
-					onRightClick();
-				return;
-			}
+		return "ATK " + formatEnvTime (atkMs) + " | RLS " + formatEnvTime (rlsMs);
+	}
 
-			juce::TextButton::mouseUp (e);
-		}
-	};
-
-	struct PopupClickableLabel final : public juce::Label
-	{
-		using juce::Label::Label;
-		std::function<void()> onClick;
-
-		void mouseUp (const juce::MouseEvent& e) override
-		{
-			juce::Label::mouseUp (e);
-			if (! e.mods.isPopupMenu() && onClick)
-				onClick();
-		}
-	};
 
 	struct BrowserListFrame final : public juce::Component
 	{
@@ -248,25 +232,6 @@ namespace
 		return file.getFullPathName()
 			.replaceCharacter ('\\', '/')
 			.trimCharactersAtEnd ("/");
-	}
-
-	static juce::String getDisplayBrowserPath (const juce::File& file)
-	{
-		auto path = file.getFullPathName();
-	   #if JUCE_WINDOWS
-		return path.replaceCharacter ('/', '\\');
-	   #else
-		return path.replaceCharacter ('\\', '/');
-	   #endif
-	}
-
-	static juce::String getDisplayDrivePath (char driveLetter)
-	{
-	   #if JUCE_WINDOWS
-		return juce::String::charToString (driveLetter) + ":\\";
-	   #else
-		return juce::String::charToString (driveLetter) + ":/";
-	   #endif
 	}
 
 	static juce::String getDisplayFolderSuffix()
@@ -354,21 +319,11 @@ namespace
 
 			auto& item = items.getReference (rowNumber);
 
-			// Background
-			if (rowIsSelected)
-				g.fillAll (scheme.fg.withAlpha (0.3f));
-			else
-				g.fillAll (scheme.bg);
-
-			// Text
-			g.setColour (rowIsSelected ? scheme.fg : scheme.text);
-			g.setFont (juce::Font (juce::FontOptions (15.0f)));
-
 			juce::String displayText = item.displayName;
 			if (item.isDirectory)
 				displayText += getDisplayFolderSuffix();
 
-			g.drawText (displayText, 8, 0, width - 16, height, juce::Justification::centredLeft, true);
+			TR::drawLoaderBrowserListItem (g, scheme, displayText, width, height, rowIsSelected);
 		}
 
 		void listBoxItemClicked (int row, const juce::MouseEvent&) override
@@ -451,1153 +406,202 @@ namespace
 }
 
 // ============================================================================
-//  Popup static layout helpers
+//  Slider type identifiers (mirrors SAT-TR pattern; values are arbitrary)
 // ============================================================================
-static void syncGraphicsPopupState (juce::AlertWindow& aw,
-                                    const std::array<juce::Colour, 2>& defaultPalette,
-                                    const std::array<juce::Colour, 2>& customPalette,
-                                    bool useCustomPalette)
-{
-	if (auto* t = dynamic_cast<juce::ToggleButton*> (aw.findChildWithID ("paletteDefaultToggle")))
-		t->setToggleState (! useCustomPalette, juce::dontSendNotification);
-	if (auto* t = dynamic_cast<juce::ToggleButton*> (aw.findChildWithID ("paletteCustomToggle")))
-		t->setToggleState (useCustomPalette, juce::dontSendNotification);
-
-	for (int i = 0; i < 2; ++i)
-	{
-		if (auto* dflt = dynamic_cast<juce::TextButton*> (aw.findChildWithID ("defaultSwatch" + juce::String (i))))
-			setPaletteSwatchColour (*dflt, defaultPalette[(size_t) i]);
-		if (auto* custom = dynamic_cast<juce::TextButton*> (aw.findChildWithID ("customSwatch" + juce::String (i))))
-		{
-			setPaletteSwatchColour (*custom, customPalette[(size_t) i]);
-			custom->setTooltip (colourToHexRgb (customPalette[(size_t) i]));
-		}
-	}
-
-	auto applyLabelTextColourTo = [] (juce::Label* lbl, juce::Colour col)
-	{
-		if (lbl != nullptr)
-			lbl->setColour (juce::Label::textColourId, col);
-	};
-
-	const juce::Colour activeText = useCustomPalette ? customPalette[0] : defaultPalette[0];
-	applyLabelTextColourTo (dynamic_cast<juce::Label*> (aw.findChildWithID ("paletteDefaultLabel")), activeText);
-	applyLabelTextColourTo (dynamic_cast<juce::Label*> (aw.findChildWithID ("paletteCustomLabel")), activeText);
-	applyLabelTextColourTo (dynamic_cast<juce::Label*> (aw.findChildWithID ("paletteTitle")), activeText);
-	applyLabelTextColourTo (dynamic_cast<juce::Label*> (aw.findChildWithID ("fxLabel")), activeText);
-}
-
-static void layoutGraphicsPopupContent (juce::AlertWindow& aw)
-{
-	layoutAlertWindowButtons (aw);
-
-	auto snapEven = [] (int v) { return v & ~1; };
-
-	const int contentLeft = kPromptInnerMargin;
-	const int contentRight = aw.getWidth() - kPromptInnerMargin;
-	const int contentW = juce::jmax (0, contentRight - contentLeft);
-
-	auto* dfltToggle = dynamic_cast<juce::ToggleButton*> (aw.findChildWithID ("paletteDefaultToggle"));
-	auto* dfltLabel  = dynamic_cast<juce::Label*> (aw.findChildWithID ("paletteDefaultLabel"));
-	auto* customToggle = dynamic_cast<juce::ToggleButton*> (aw.findChildWithID ("paletteCustomToggle"));
-	auto* customLabel  = dynamic_cast<juce::Label*> (aw.findChildWithID ("paletteCustomLabel"));
-	auto* paletteTitle = dynamic_cast<juce::Label*> (aw.findChildWithID ("paletteTitle"));
-	auto* fxToggle = dynamic_cast<juce::ToggleButton*> (aw.findChildWithID ("fxToggle"));
-	auto* fxLabel  = dynamic_cast<juce::Label*> (aw.findChildWithID ("fxLabel"));
-	auto* okBtn = aw.getNumButtons() > 0 ? aw.getButton (0) : nullptr;
-
-	constexpr int toggleBox = GraphicsPromptLayout::toggleBox;
-	constexpr int toggleGap = 4;
-	constexpr int toggleVisualInsetLeft = 2;
-	constexpr int swatchSize = GraphicsPromptLayout::swatchSize;
-	constexpr int swatchGap = GraphicsPromptLayout::swatchGap;
-	constexpr int columnGap = GraphicsPromptLayout::columnGap;
-	constexpr int titleH = GraphicsPromptLayout::titleHeight;
-
-	const int toggleVisualSide = juce::jlimit (14, juce::jmax (14, toggleBox - 2), (int) std::lround ((double) toggleBox * 0.65));
-
-	const int swatchW = swatchSize;
-	const int swatchH = (2 * swatchSize) + swatchGap;
-	const int swatchGroupSize = (2 * swatchW) + swatchGap;
-	const int swatchesH = swatchH;
-	const int modeH = toggleBox;
-
-	const int baseGap1 = GraphicsPromptLayout::titleToModeGap;
-	const int baseGap2 = GraphicsPromptLayout::modeToSwatchesGap;
-
-	const int titleY = snapEven (kPromptFooterBottomPad);
-	const int footerY = getAlertButtonsTop (aw);
-
-	const int bodyH = modeH + baseGap2 + swatchesH;
-	const int bodyZoneTop = titleY + titleH + baseGap1;
-	const int bodyZoneBottom = footerY - baseGap1;
-	const int bodyZoneH = juce::jmax (0, bodyZoneBottom - bodyZoneTop);
-	const int bodyY = snapEven (bodyZoneTop + juce::jmax (0, (bodyZoneH - bodyH) / 2));
-
-	const int modeY = bodyY;
-	const int blocksY = snapEven (modeY + modeH + baseGap2);
-
-	const int dfltLabelW = (dfltLabel != nullptr) ? juce ::jmax (38, stringWidth (dfltLabel->getFont(), "DFLT") + 2) : 40;
-	const int customLabelW = (customLabel != nullptr) ? juce ::jmax (38, stringWidth (customLabel->getFont(), "CSTM") + 2) : 40;
-	const int fxLabelW = (fxLabel != nullptr) ? juce ::jmax (90, stringWidth (fxLabel->getFont(), fxLabel->getText().toUpperCase()) + 2)
-	                   : 96;
-
-	const int toggleLabelStartOffset = toggleVisualInsetLeft + toggleVisualSide + toggleGap;
-	const int dfltRowW = toggleLabelStartOffset + dfltLabelW;
-	const int customRowW = toggleLabelStartOffset + customLabelW;
-	const int fxRowW = toggleLabelStartOffset + fxLabelW;
-	const int okBtnW = (okBtn != nullptr) ? okBtn->getWidth() : 96;
-
-	const int leftColumnW = juce::jmax (swatchGroupSize, juce::jmax (dfltRowW, fxRowW));
-	const int rightColumnW = juce::jmax (swatchGroupSize, juce::jmax (customRowW, okBtnW));
-	const int columnsRowW = leftColumnW + columnGap + rightColumnW;
-	const int columnsX = snapEven (contentLeft + juce::jmax (0, (contentW - columnsRowW) / 2));
-	const int col0X = columnsX;
-	const int col1X = columnsX + leftColumnW + columnGap;
-
-	const int dfltX = col0X;
-	const int customX = col1X;
-
-	const int defaultSwatchStartX = col0X;
-	const int customSwatchStartX = col1X;
-
-	if (paletteTitle != nullptr)
-	{
-		const int paletteW = juce::jmax (100, juce::jmin (leftColumnW, contentRight - col0X));
-		paletteTitle->setBounds (col0X, titleY, paletteW, titleH);
-	}
-
-	if (dfltToggle != nullptr)   dfltToggle->setBounds (dfltX, modeY, toggleBox, toggleBox);
-	if (dfltLabel != nullptr)    dfltLabel->setBounds (dfltX + toggleLabelStartOffset, modeY, dfltLabelW, toggleBox);
-	if (customToggle != nullptr) customToggle->setBounds (customX, modeY, toggleBox, toggleBox);
-	if (customLabel != nullptr)  customLabel->setBounds (customX + toggleLabelStartOffset, modeY, customLabelW, toggleBox);
-
-	auto placeSwatchGroup = [&] (const juce::String& prefix, int startX)
-	{
-		const int startY = blocksY;
-		for (int i = 0; i < 2; ++i)
-		{
-			if (auto* b = dynamic_cast<juce::TextButton*> (aw.findChildWithID (prefix + juce::String (i))))
-			{
-				b->setBounds (startX + i * (swatchW + swatchGap), startY, swatchW, swatchH);
-			}
-		}
-	};
-
-	placeSwatchGroup ("defaultSwatch", defaultSwatchStartX);
-	placeSwatchGroup ("customSwatch", customSwatchStartX);
-
-	if (okBtn != nullptr)
-	{
-		auto okR = okBtn->getBounds();
-		okR.setX (col1X);
-		okR.setY (footerY);
-		okBtn->setBounds (okR);
-
-		const int fxY = snapEven (footerY + juce::jmax (0, (okR.getHeight() - toggleBox) / 2));
-		const int fxX = col0X;
-		if (fxToggle != nullptr) fxToggle->setBounds (fxX, fxY, toggleBox, toggleBox);
-		if (fxLabel != nullptr)  fxLabel->setBounds (fxX + toggleLabelStartOffset, fxY, fxLabelW, toggleBox);
-	}
-
-	auto updateVisualBounds = [] (juce::Component* c, int& minX, int& maxR)
-	{
-		if (c == nullptr)
-			return;
-		const auto r = c->getBounds();
-		minX = juce::jmin (minX, r.getX());
-		maxR = juce::jmax (maxR, r.getRight());
-	};
-
-	int visualMinX = aw.getWidth();
-	int visualMaxR = 0;
-
-	updateVisualBounds (paletteTitle, visualMinX, visualMaxR);
-	updateVisualBounds (dfltToggle, visualMinX, visualMaxR);
-	updateVisualBounds (dfltLabel, visualMinX, visualMaxR);
-	updateVisualBounds (customToggle, visualMinX, visualMaxR);
-	updateVisualBounds (customLabel, visualMinX, visualMaxR);
-	updateVisualBounds (fxToggle, visualMinX, visualMaxR);
-	updateVisualBounds (fxLabel, visualMinX, visualMaxR);
-	updateVisualBounds (okBtn, visualMinX, visualMaxR);
-
-	for (int i = 0; i < 2; ++i)
-	{
-		updateVisualBounds (aw.findChildWithID ("defaultSwatch" + juce::String (i)), visualMinX, visualMaxR);
-		updateVisualBounds (aw.findChildWithID ("customSwatch" + juce::String (i)), visualMinX, visualMaxR);
-	}
-
-	if (visualMaxR > visualMinX)
-	{
-		const int leftMarginToPrompt = visualMinX;
-		const int rightMarginToPrompt = aw.getWidth() - visualMaxR;
-
-		int dx = (rightMarginToPrompt - leftMarginToPrompt) / 2;
-
-		const int minDx = contentLeft - visualMinX;
-		const int maxDx = contentRight - visualMaxR;
-		dx = juce::jlimit (minDx, maxDx, dx);
-
-		if (dx != 0)
-		{
-			auto shiftX = [dx] (juce::Component* c)
-			{
-				if (c == nullptr)
-					return;
-				auto r = c->getBounds();
-				r.setX (r.getX() + dx);
-				c->setBounds (r);
-			};
-
-			shiftX (paletteTitle);
-			shiftX (dfltToggle);
-			shiftX (dfltLabel);
-			shiftX (customToggle);
-			shiftX (customLabel);
-			shiftX (fxToggle);
-			shiftX (fxLabel);
-			shiftX (okBtn);
-
-			for (int i = 0; i < 2; ++i)
-			{
-				shiftX (aw.findChildWithID ("defaultSwatch" + juce::String (i)));
-				shiftX (aw.findChildWithID ("customSwatch" + juce::String (i)));
-			}
-		}
-	}
-}
-
-static void layoutInfoPopupContent (juce::AlertWindow& aw)
-{
-	layoutAlertWindowButtons (aw);
-
-	const int contentTop = kPromptBodyTopPad;
-	const int contentBottom = getAlertButtonsTop (aw) - kPromptBodyBottomPad;
-	const int contentH = juce::jmax (0, contentBottom - contentTop);
-	const int bodyW = aw.getWidth() - (2 * kPromptInnerMargin);
-
-	auto* viewport = dynamic_cast<juce::Viewport*> (aw.findChildWithID ("bodyViewport"));
-	if (viewport == nullptr)
-		return;
-
-	viewport->setBounds (kPromptInnerMargin, contentTop, bodyW, contentH);
-
-	auto* content = viewport->getViewedComponent();
-	if (content == nullptr)
-		return;
-
-	constexpr int kItemGap = 10;
-	constexpr int kBodyInsetX = 5;
-	int y = 0;
-	const int innerW = juce::jmax (0, bodyW - kBodyInsetX * 2);
-
-	for (int i = 0; i < content->getNumChildComponents(); ++i)
-	{
-		auto* child = content->getChildComponent (i);
-		if (child == nullptr || ! child->isVisible())
-			continue;
-
-		int itemH = 30;
-		if (auto* label = dynamic_cast<juce::Label*> (child))
-		{
-			auto font = label->getFont();
-			const auto text = label->getText();
-			const auto border = label->getBorderSize();
-
-			if (! text.containsChar ('\n'))
-			{
-				itemH = (int) std::ceil (font.getHeight()) + border.getTopAndBottom();
-			}
-			else
-			{
-				juce::AttributedString as;
-				as.append (text, font, label->findColour (juce::Label::textColourId));
-				as.setJustification (label->getJustificationType());
-				juce::TextLayout layout;
-				const int textAreaW = innerW - border.getLeftAndRight();
-				layout.createLayout (as, (float) juce::jmax (1, textAreaW));
-				itemH = juce::jmax (20, (int) std::ceil (layout.getHeight() + font.getDescent())
-				                        + border.getTopAndBottom() + 4);
-			}
-		}
-		else if (dynamic_cast<juce::HyperlinkButton*> (child) != nullptr)
-		{
-			itemH = 28;
-		}
-
-		child->setBounds (kBodyInsetX, y, innerW, itemH);
-
-		if (auto* label = dynamic_cast<juce::Label*> (child))
-		{
-			const auto& props = label->getProperties();
-			if (props.contains ("poemPadFraction"))
-			{
-				const float padFrac = (float) props["poemPadFraction"];
-				const int padPx = juce::jmax (4, (int) std::round (innerW * padFrac));
-				label->setBorderSize (juce::BorderSize<int> (0, padPx, 0, padPx));
-
-				auto font = label->getFont();
-				const int textAreaW = innerW - 2 * padPx;
-				for (float scale = 1.0f; scale >= 0.65f; scale -= 0.025f)
-				{
-					font.setHorizontalScale (scale);
-					juce::GlyphArrangement glyphs;
-					glyphs.addLineOfText (font, label->getText(), 0.0f, 0.0f);
-					if (static_cast<int> (std::ceil (glyphs.getBoundingBox (0, -1, false).getWidth())) <= textAreaW)
-						break;
-				}
-				label->setFont (font);
-			}
-		}
-
-		y += itemH + kItemGap;
-	}
-
-	if (y > kItemGap)
-		y -= kItemGap;
-
-	content->setSize (innerW, juce::jmax (contentH, y));
-}
-
-//==============================================================================
-//  BarSlider::getTextFromValue
-//==============================================================================
-juce::String CABTRAudioProcessorEditor::BarSlider::getTextFromValue (double v)
-{
-	if (owner == nullptr)
-		return juce::Slider::getTextFromValue (v);
-
-	switch (type_)
-	{
-		case Type::HpFreq:
-		case Type::LpFreq:
-			return formatFrequencyValue (v);
-
-		case Type::Input:
-		case Type::Output:
-		case Type::GlobalOutput:
-			return formatGainFaderDb ((float) v);
-
-		case Type::LimThreshold:
-			return juce::String (v, 1) + " dB";
-
-		case Type::Tilt:
-			return juce::String (v, 1) + " dB";
-
-		case Type::Start:
-		case Type::End:
-		case Type::Delay:
-			return formatTimeValue (v);
-
-		case Type::Size:
-			return juce::String (juce::roundToInt (v * 100.0)) + "%";
-
-		case Type::Pan:
-		{
-			double percent = v * 100.0;
-			if (std::abs (percent - 50.0) < 1.0)
-				return "C";
-			if (percent < 50.0)
-				return "L" + juce::String (50.0 - percent, 0);
-			return "R" + juce::String (percent - 50.0, 0);
-		}
-
-		case Type::Fred:
-		case Type::Pos:
-		case Type::Reso:
-		case Type::Variation:
-		case Type::Mix:
-		case Type::GlobalMix:
-			return juce::String (juce::roundToInt (v * 100.0)) + "%";
-
-		default:
-			break;
-	}
-
-	return juce::Slider::getTextFromValue (v);
-}
-
-//==============================================================================
-//  FilterBarComponent implementations
-//==============================================================================
-juce::Rectangle<float> CABTRAudioProcessorEditor::FilterBarComponent::getInnerArea() const
-{
-	return getLocalBounds().toFloat().reduced (kPad);
-}
-
-float CABTRAudioProcessorEditor::FilterBarComponent::freqToNormX (float freq) const
-{
-	const float clamped = juce::jlimit (kMinFreq, kMaxFreq, freq);
-	return std::log2 (clamped / kMinFreq) / std::log2 (kMaxFreq / kMinFreq);
-}
-
-float CABTRAudioProcessorEditor::FilterBarComponent::normXToFreq (float normX) const
-{
-	const float n = juce::jlimit (0.0f, 1.0f, normX);
-	return kMinFreq * std::pow (2.0f, n * std::log2 (kMaxFreq / kMinFreq));
-}
-
-float CABTRAudioProcessorEditor::FilterBarComponent::getMarkerScreenX (float freq) const
-{
-	const auto inner = getInnerArea();
-	return inner.getX() + freqToNormX (freq) * inner.getWidth();
-}
-
-CABTRAudioProcessorEditor::FilterBarComponent::DragTarget
-CABTRAudioProcessorEditor::FilterBarComponent::hitTestMarker (juce::Point<float> p) const
-{
-	const float hpX = getMarkerScreenX (hpFreq_);
-	const float lpX = getMarkerScreenX (lpFreq_);
-	const float distHp = std::abs (p.x - hpX);
-	const float distLp = std::abs (p.x - lpX);
-
-	if (distHp <= kMarkerHitPx && distHp <= distLp)
-		return HP;
-	if (distLp <= kMarkerHitPx)
-		return LP;
-	if (distHp <= kMarkerHitPx)
-		return HP;
-
-	return None;
-}
-
-void CABTRAudioProcessorEditor::FilterBarComponent::setFreqFromMouseX (float mouseX, DragTarget target)
-{
-	if (owner == nullptr || target == None)
-		return;
-
-	const auto inner = getInnerArea();
-	const float normX = (inner.getWidth() > 0.0f) ? (mouseX - inner.getX()) / inner.getWidth() : 0.0f;
-	float freq = normXToFreq (normX);
-
-	auto& proc = owner->audioProcessor;
-	auto pick = [this] (const char* a, const char* b, const char* c) { return loaderIndex_ == 0 ? a : (loaderIndex_ == 1 ? b : c); };
-	const char* hpId = pick (CABTRAudioProcessor::kParamHpFreqA, CABTRAudioProcessor::kParamHpFreqB, CABTRAudioProcessor::kParamHpFreqC);
-	const char* lpId = pick (CABTRAudioProcessor::kParamLpFreqA, CABTRAudioProcessor::kParamLpFreqB, CABTRAudioProcessor::kParamLpFreqC);
-
-	// Clamp so HP never exceeds LP and vice-versa
-	if (target == HP)
-	{
-		const float otherFreq = proc.getValueTreeState().getRawParameterValue (lpId)->load();
-		freq = juce::jmin (freq, otherFreq);
-	}
-	else
-	{
-		const float otherFreq = proc.getValueTreeState().getRawParameterValue (hpId)->load();
-		freq = juce::jmax (freq, otherFreq);
-	}
-
-	const char* paramId = (target == HP) ? hpId : lpId;
-	if (auto* param = proc.getValueTreeState().getParameter (paramId))
-		param->setValueNotifyingHost (param->convertTo0to1 (freq));
-}
-
-void CABTRAudioProcessorEditor::FilterBarComponent::updateTooltipForTarget (DragTarget target)
-{
-	if (target == HP)
-	{
-		setTooltip ("HP: " + formatFrequencyValue (hpFreq_));
-	}
-	else if (target == LP)
-	{
-		setTooltip ("LP: " + formatFrequencyValue (lpFreq_));
-	}
-	else
-	{
-		setTooltip ({});
-	}
-}
-
-void CABTRAudioProcessorEditor::FilterBarComponent::updateFromProcessor()
-{
-	if (owner == nullptr) return;
-	auto& proc = owner->audioProcessor;
-	auto pick = [this] (const char* a, const char* b, const char* c) { return loaderIndex_ == 0 ? a : (loaderIndex_ == 1 ? b : c); };
-	const char* hpId   = pick (CABTRAudioProcessor::kParamHpFreqA, CABTRAudioProcessor::kParamHpFreqB, CABTRAudioProcessor::kParamHpFreqC);
-	const char* lpId   = pick (CABTRAudioProcessor::kParamLpFreqA, CABTRAudioProcessor::kParamLpFreqB, CABTRAudioProcessor::kParamLpFreqC);
-	const char* hpOnId = pick (CABTRAudioProcessor::kParamHpOnA,   CABTRAudioProcessor::kParamHpOnB,   CABTRAudioProcessor::kParamHpOnC);
-	const char* lpOnId = pick (CABTRAudioProcessor::kParamLpOnA,   CABTRAudioProcessor::kParamLpOnB,   CABTRAudioProcessor::kParamLpOnC);
-
-	const float newHpFreq = proc.getValueTreeState().getRawParameterValue (hpId)->load();
-	const float newLpFreq = proc.getValueTreeState().getRawParameterValue (lpId)->load();
-	const bool  newHpOn   = proc.getValueTreeState().getRawParameterValue (hpOnId)->load() > 0.5f;
-	const bool  newLpOn   = proc.getValueTreeState().getRawParameterValue (lpOnId)->load() > 0.5f;
-
-	if (newHpFreq == hpFreq_ && newLpFreq == lpFreq_ && newHpOn == hpOn_ && newLpOn == lpOn_)
-		return;
-
-	hpFreq_ = newHpFreq;
-	lpFreq_ = newLpFreq;
-	hpOn_   = newHpOn;
-	lpOn_   = newLpOn;
-	repaint();
-}
-
-void CABTRAudioProcessorEditor::FilterBarComponent::paint (juce::Graphics& g)
-{
-	const auto r = getLocalBounds().toFloat();
-
-	// Outline
-	g.setColour (scheme.outline);
-	g.drawRect (r, 4.0f);
-
-	// Background
-	const auto inner = getInnerArea();
-	g.setColour (scheme.bg);
-	g.fillRect (inner);
-
-	// Pass-band fill (between HP and LP)
-	if (hpOn_ || lpOn_)
-	{
-		const float hpX = hpOn_ ? getMarkerScreenX (hpFreq_) : inner.getX();
-		const float lpX = lpOn_ ? getMarkerScreenX (lpFreq_) : inner.getRight();
-
-		if (lpX > hpX)
-		{
-			const auto band = juce::Rectangle<float> (hpX, inner.getY(), lpX - hpX, inner.getHeight());
-			g.setColour (scheme.fg.withAlpha (0.12f));
-			g.fillRect (band.getIntersection (inner));
-		}
-	}
-
-	// HP marker
-	{
-		const float mx = getMarkerScreenX (hpFreq_);
-		if (mx >= inner.getX() && mx <= inner.getRight())
-		{
-			const float alpha = hpOn_ ? 1.0f : 0.25f;
-			g.setColour (scheme.fg.withAlpha (alpha));
-			const float hw = 2.5f;
-			const float overshoot = 3.0f;
-			g.fillRoundedRectangle (mx - hw, inner.getY() - overshoot, hw * 2.0f,
-			                        inner.getHeight() + overshoot * 2.0f, 2.0f);
-		}
-	}
-
-	// LP marker
-	{
-		const float mx = getMarkerScreenX (lpFreq_);
-		if (mx >= inner.getX() && mx <= inner.getRight())
-		{
-			const float alpha = lpOn_ ? 1.0f : 0.25f;
-			g.setColour (scheme.fg.withAlpha (alpha));
-			const float hw = 2.5f;
-			const float overshoot = 3.0f;
-			g.fillRoundedRectangle (mx - hw, inner.getY() - overshoot, hw * 2.0f,
-			                        inner.getHeight() + overshoot * 2.0f, 2.0f);
-		}
-	}
-}
-
-void CABTRAudioProcessorEditor::FilterBarComponent::mouseDown (const juce::MouseEvent& e)
-{
-	if (e.mods.isPopupMenu())
-	{
-		if (owner != nullptr)
-			owner->openFilterPrompt (loaderIndex_);
-		return;
-	}
-
-	currentDrag_ = hitTestMarker (e.position);
-	if (currentDrag_ != None)
-	{
-		setFreqFromMouseX (e.position.x, currentDrag_);
-		updateFromProcessor();
-		updateTooltipForTarget (currentDrag_);
-	}
-}
-
-void CABTRAudioProcessorEditor::FilterBarComponent::mouseDrag (const juce::MouseEvent& e)
-{
-	if (currentDrag_ != None)
-	{
-		setFreqFromMouseX (e.position.x, currentDrag_);
-		updateFromProcessor();
-		updateTooltipForTarget (currentDrag_);
-	}
-}
-
-void CABTRAudioProcessorEditor::FilterBarComponent::mouseUp (const juce::MouseEvent&)
-{
-	currentDrag_ = None;
-}
-
-void CABTRAudioProcessorEditor::FilterBarComponent::mouseMove (const juce::MouseEvent& e)
-{
-	updateTooltipForTarget (hitTestMarker (e.position));
-}
-
-void CABTRAudioProcessorEditor::FilterBarComponent::mouseDoubleClick (const juce::MouseEvent& e)
-{
-	if (owner == nullptr) return;
-	auto& proc = owner->audioProcessor;
-	auto pick = [this] (const char* a, const char* b, const char* c) { return loaderIndex_ == 0 ? a : (loaderIndex_ == 1 ? b : c); };
-
-	const auto target = hitTestMarker (e.position);
-	if (target == HP)
-	{
-		const char* paramId = pick (CABTRAudioProcessor::kParamHpOnA, CABTRAudioProcessor::kParamHpOnB, CABTRAudioProcessor::kParamHpOnC);
-		if (auto* param = proc.getValueTreeState().getParameter (paramId))
-		{
-			const bool current = param->getValue() > 0.5f;
-			param->setValueNotifyingHost (current ? 0.0f : 1.0f);
-		}
-	}
-	else if (target == LP)
-	{
-		const char* paramId = pick (CABTRAudioProcessor::kParamLpOnA, CABTRAudioProcessor::kParamLpOnB, CABTRAudioProcessor::kParamLpOnC);
-		if (auto* param = proc.getValueTreeState().getParameter (paramId))
-		{
-			const bool current = param->getValue() > 0.5f;
-			param->setValueNotifyingHost (current ? 0.0f : 1.0f);
-		}
-	}
-	else
-	{
-		owner->openFilterPrompt (loaderIndex_);
-	}
-}
-
-//==============================================================================
-//  DualMixBarComponent implementations
-//==============================================================================
-juce::Rectangle<float> CABTRAudioProcessorEditor::DualMixBarComponent::getInnerArea() const
-{
-	return getLocalBounds().toFloat().reduced (kPad);
-}
-
-CABTRAudioProcessorEditor::DualMixBarComponent::DragTarget
-CABTRAudioProcessorEditor::DualMixBarComponent::hitTestMarker (juce::Point<float> p) const
-{
-	const auto inner = getInnerArea();
-	const float halfW = inner.getWidth() * 0.5f;
-	const float midX  = inner.getX() + halfW;
-	return (p.x < midX) ? DRY : WET;
-}
-
-void CABTRAudioProcessorEditor::DualMixBarComponent::setLevelFromMouseX (float mouseX, DragTarget target)
-{
-	if (owner == nullptr || target == None)
-		return;
-	const auto inner = getInnerArea();
-	const float halfW = inner.getWidth() * 0.5f;
-	float level;
-	if (target == DRY)
-		level = (halfW > 0.0f) ? juce ::jlimit (0.0f, 1.0f, (mouseX - inner.getX()) / halfW) : 0.0f;
-	else
-		level = (halfW > 0.0f) ? juce ::jlimit (0.0f, 1.0f, (mouseX - (inner.getX() + halfW)) / halfW) : 0.0f;
-
-	const char* paramId = (target == DRY) ? CABTRAudioProcessor ::kParamDryLevel
-	                                      : CABTRAudioProcessor::kParamWetLevel;
-	auto& proc = owner->audioProcessor;
-	if (auto* param = proc.getValueTreeState().getParameter (paramId))
-		param->setValueNotifyingHost (level);
-}
-
-void CABTRAudioProcessorEditor::DualMixBarComponent::updateTooltipForTarget (DragTarget target)
-{
-	if (target == None)
-	{
-		setTooltip ({});
-		return;
-	}
-
-	const float level = (target == DRY) ? dryLevel_ : wetLevel_;
-	const float dB = (level <= 0.0001f) ? -100.0f : 20.0f * std::log10 (level);
-	const juce::String label = (target == DRY) ? "DRY" : "WET";
-	if (dB <= -100.0f)
-		setTooltip (label + ": -INF dB");
-	else
-		setTooltip (label + ": " + juce::String (dB, 1) + " dB");
-}
-
-void CABTRAudioProcessorEditor::DualMixBarComponent::updateFromProcessor()
-{
-	if (owner == nullptr) return;
-	auto& proc = owner->audioProcessor;
-	const float newDry = proc.getValueTreeState().getRawParameterValue (CABTRAudioProcessor::kParamDryLevel)->load();
-	const float newWet = proc.getValueTreeState().getRawParameterValue (CABTRAudioProcessor::kParamWetLevel)->load();
-	if (newDry == dryLevel_ && newWet == wetLevel_)
-		return;
-	dryLevel_ = newDry;
-	wetLevel_ = newWet;
-	repaint();
-}
-
-void CABTRAudioProcessorEditor::DualMixBarComponent::paint (juce::Graphics& g)
-{
-	const auto r = getLocalBounds().toFloat();
-	g.setColour (scheme.outline);
-	g.drawRect (r, 4.0f);
-	const auto inner = getInnerArea();
-	g.setColour (scheme.bg);
-	g.fillRect (inner);
-	const float halfW = inner.getWidth() * 0.5f;
-	const float divX  = inner.getX() + halfW;
-
-	g.setColour (scheme.fg.withAlpha (0.25f));
-	g.drawVerticalLine ((int) divX, inner.getY(), inner.getBottom());
-
-	{
-		const float fillW = dryLevel_ * halfW;
-		g.setColour (scheme.fg.withAlpha (0.18f));
-		g.fillRect (juce::Rectangle<float> (inner.getX(), inner.getY(), fillW, inner.getHeight())
-		             .getIntersection (inner));
-	}
-	{
-		const float fillW = wetLevel_ * halfW;
-		g.setColour (scheme.fg.withAlpha (0.35f));
-		g.fillRect (juce::Rectangle<float> (divX, inner.getY(), fillW, inner.getHeight())
-		             .getIntersection (inner));
-	}
-	{
-		const float mx = inner.getX() + dryLevel_ * halfW;
-		if (mx >= inner.getX() && mx <= divX)
-		{
-			const float hw = 2.5f;
-			const float overshoot = 3.0f;
-			g.setColour (scheme.fg.withAlpha (0.7f));
-			g.fillRoundedRectangle (mx - hw, inner.getY() - overshoot, hw * 2.0f,
-			                        inner.getHeight() + overshoot * 2.0f, 2.0f);
-		}
-	}
-	{
-		const float mx = divX + wetLevel_ * halfW;
-		if (mx >= divX && mx <= inner.getRight())
-		{
-			const float hw = 2.5f;
-			const float overshoot = 3.0f;
-			g.setColour (scheme.fg);
-			g.fillRoundedRectangle (mx - hw, inner.getY() - overshoot, hw * 2.0f,
-			                        inner.getHeight() + overshoot * 2.0f, 2.0f);
-		}
-	}
-}
-
-void CABTRAudioProcessorEditor::DualMixBarComponent::mouseDown (const juce::MouseEvent& e)
-{
-	if (e.mods.isPopupMenu())
-	{
-		if (owner != nullptr)
-			owner->openMixSendPrompt();
-		return;
-	}
-	currentDrag_ = hitTestMarker (e.position);
-	if (currentDrag_ != None)
-	{
-		lastTouched_ = currentDrag_;
-		setLevelFromMouseX (e.position.x, currentDrag_);
-		updateFromProcessor();
-		updateTooltipForTarget (currentDrag_);
-		if (owner != nullptr)
-		{
-			owner->legendDirty = true;
-			owner->repaint();
-		}
-	}
-}
-
-void CABTRAudioProcessorEditor::DualMixBarComponent::mouseDrag (const juce::MouseEvent& e)
-{
-	if (currentDrag_ != None)
-	{
-		setLevelFromMouseX (e.position.x, currentDrag_);
-		updateFromProcessor();
-		updateTooltipForTarget (currentDrag_);
-		if (owner != nullptr)
-		{
-			owner->legendDirty = true;
-			owner->repaint();
-		}
-	}
-}
-
-void CABTRAudioProcessorEditor::DualMixBarComponent::mouseUp (const juce::MouseEvent&)
-{
-	currentDrag_ = None;
-}
-
-void CABTRAudioProcessorEditor::DualMixBarComponent::mouseMove (const juce::MouseEvent& e)
-{
-	updateTooltipForTarget (hitTestMarker (e.position));
-}
-
-//==============================================================================
-//  LookAndFeel implementations
-//==============================================================================
-void CABTRAudioProcessorEditor::MinimalLNF::drawLinearSlider (
-	juce::Graphics& g, int x, int y, int width, int height,
-	float sliderPos, float /*minSliderPos*/, float /*maxSliderPos*/,
-	const juce::Slider::SliderStyle /*style*/, juce::Slider& /*slider*/)
-{
-	const juce::Rectangle<float> r ((float) x, (float) y, (float) width, (float) height);
-
-	g.setColour (scheme.outline);
-	g.drawRect (r, 4.0f);
-
-	const float pad = 7.0f;
-	auto inner = r.reduced (pad);
-
-	g.setColour (scheme.bg);
-	g.fillRect (inner);
-
-	const float fillW = juce::jlimit (0.0f, inner.getWidth(), sliderPos - inner.getX());
-	auto fill = inner.withWidth (fillW);
-
-	g.setColour (scheme.fg);
-	g.fillRect (fill);
-}
-
-void CABTRAudioProcessorEditor::MinimalLNF::drawTickBox (
-	juce::Graphics& g, juce::Component& button,
-	float x, float y, float w, float h,
-	bool ticked, bool /*isEnabled*/, bool /*highlighted*/, bool /*down*/)
-{
-	juce::ignoreUnused (x, y, w, h);
-
-	const auto local = button.getLocalBounds().toFloat().reduced (1.0f);
-	const float side = juce::jlimit (14.0f,
-	                                 juce::jmax (14.0f, local.getHeight() - 2.0f),
-	                                 std::round (local.getHeight() * 0.65f));
-
-	auto r = juce::Rectangle<float> (local.getX() + 2.0f,
-	                                 local.getCentreY() - (side * 0.5f),
-	                                 side, side).getIntersection (local);
-
-	if (ticked)
-	{
-		g.setColour (scheme.outline);
-		g.fillRect (r);
-	}
-	else
-	{
-		g.setColour (scheme.outline);
-		g.drawRect (r, 4.0f);
-
-		const float innerInset = juce::jlimit (1.0f, side * 0.45f, side * UiMetrics::tickBoxInnerInsetRatio);
-		auto inner = r.reduced (innerInset);
-		g.setColour (scheme.bg);
-		g.fillRect (inner);
-	}
-}
-
-void CABTRAudioProcessorEditor::MinimalLNF::drawToggleButton (
-	juce::Graphics& g, juce::ToggleButton& button,
-	bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown)
-{
-	const auto local = button.getLocalBounds().toFloat().reduced (1.0f);
-	const float side = juce::jlimit (14.0f,
-	                                 juce::jmax (14.0f, local.getHeight() - 2.0f),
-	                                 std::round (local.getHeight() * 0.65f));
-
-	drawTickBox (g, button, 0, 0, 0, 0,
-	             button.getToggleState(), button.isEnabled(),
-	             shouldDrawButtonAsHighlighted, shouldDrawButtonAsDown);
-
-	const float textX = local.getX() + 2.0f + side + 2.0f;
-	auto textArea = button.getLocalBounds().toFloat();
-	textArea.removeFromLeft (textX);
-
-	g.setColour (button.findColour (juce::ToggleButton::textColourId));
-
-	float fontSize = juce::jlimit (12.0f, 40.0f, (float) button.getHeight() - 6.0f);
-
-	// Shrink font if text would overflow available width
-	const auto text = button.getButtonText();
-	const float availW = textArea.getWidth();
-	if (availW > 0)
-	{
-		juce::Font testFont (juce::FontOptions (fontSize).withStyle ("Bold"));
-		juce::GlyphArrangement ga;
-		ga.addLineOfText (testFont, text, 0.0f, 0.0f);
-		const float neededW = ga.getBoundingBox (0, -1, false).getWidth();
-		if (neededW > availW)
-			fontSize = juce::jmax (8.0f, fontSize * (availW / neededW));
-	}
-
-	g.setFont (juce::Font (juce::FontOptions (fontSize).withStyle ("Bold")));
-
-	g.drawText (text, textArea,
-	            juce::Justification::centredLeft, false);
-}
-
-void CABTRAudioProcessorEditor::MinimalLNF::drawButtonBackground (
-	juce::Graphics& g, juce::Button& button,
-	const juce::Colour& backgroundColour,
-	bool shouldDrawButtonAsHighlighted,
-	bool shouldDrawButtonAsDown)
-{
-	auto r = button.getLocalBounds();
-
-	auto fill = backgroundColour;
-	if (shouldDrawButtonAsDown)
-		fill = fill.brighter (0.12f);
-	else if (shouldDrawButtonAsHighlighted)
-		fill = fill.brighter (0.06f);
-
-	g.setColour (fill);
-	g.fillRect (r);
-
-	g.setColour (scheme.outline);
-	g.drawRect (r.reduced (1), 3);
-}
-
-void CABTRAudioProcessorEditor::MinimalLNF::drawComboBox (
-	juce::Graphics& g, int width, int height,
-	bool /*isButtonDown*/, int /*buttonX*/, int /*buttonY*/,
-	int /*buttonW*/, int /*buttonH*/, juce::ComboBox& /*box*/)
-{
-	const juce::Rectangle<int> r (0, 0, width, height);
-
-	g.setColour (scheme.bg);
-	g.fillRect (r);
-
-	g.setColour (scheme.outline);
-	g.drawRect (r, 3);
-}
-
-void CABTRAudioProcessorEditor::MinimalLNF::drawPopupMenuBackground (
-	juce::Graphics& g, int width, int height)
-{
-	g.fillAll (scheme.bg);
-	g.setColour (scheme.outline);
-	g.drawRect (0, 0, width, height, 2);
-}
-
-juce::Font CABTRAudioProcessorEditor::MinimalLNF::getComboBoxFont (juce::ComboBox& box)
-{
-	const float h = juce::jlimit (12.0f, 24.0f, box.getHeight() * 0.59f);
-	return juce::Font (juce::FontOptions (h).withStyle ("Bold"));
-}
-
-void CABTRAudioProcessorEditor::MinimalLNF::drawScrollbar (
-	juce::Graphics& g, juce::ScrollBar&,
-	int x, int y, int width, int height,
-	bool isScrollbarVertical,
-	int thumbStartPosition, int thumbSize,
-	bool isMouseOver, bool isMouseDown)
-{
-	juce::ignoreUnused (x, y, width, height);
-
-	const auto thumbColour = scheme.text.withAlpha (isMouseDown ? 0.7f
-	                                                 : isMouseOver ? 0.5f
-	                                                               : 0.3f);
-	constexpr float barThickness = 7.0f;
-	constexpr float cornerRadius = 3.5f;
-
-	if (isScrollbarVertical)
-	{
-		const float bx = (float) (x + width) - barThickness - 1.0f;
-		g.setColour (thumbColour);
-		g.fillRoundedRectangle (bx, (float) thumbStartPosition,
-		                        barThickness, (float) thumbSize, cornerRadius);
-	}
-	else
-	{
-		const float by = (float) (y + height) - barThickness - 1.0f;
-		g.setColour (thumbColour);
-		g.fillRoundedRectangle ((float) thumbStartPosition, by,
-		                        (float) thumbSize, barThickness, cornerRadius);
-	}
-}
-
-void CABTRAudioProcessorEditor::MinimalLNF::drawAlertBox (juce::Graphics& g,
-                                                          juce::AlertWindow& alert,
-                                                          const juce::Rectangle<int>& textArea,
-                                                          juce::TextLayout& textLayout)
-{
-	auto bounds = alert.getLocalBounds();
-
-	g.setColour (scheme.bg);
-	g.fillRect (bounds);
-
-	g.setColour (scheme.outline);
-	g.drawRect (bounds.reduced (1), 3);
-
-	g.setColour (scheme.text);
-	textLayout.draw (g, textArea.toFloat());
-}
-
-void CABTRAudioProcessorEditor::MinimalLNF::drawBubble (juce::Graphics& g,
-                                                        juce::BubbleComponent&,
-                                                        const juce::Point<float>&,
-                                                        const juce::Rectangle<float>& body)
-{
-	drawOverlayPanel (g,
-	                  body.getSmallestIntegerContainer(),
-	                  findColour (juce::TooltipWindow::backgroundColourId),
-	                  findColour (juce::TooltipWindow::outlineColourId));
-}
-
-juce::Font CABTRAudioProcessorEditor::MinimalLNF::getTextButtonFont (juce::TextButton&, int buttonHeight)
-{
-	const float h = juce::jlimit (12.0f, 26.0f, buttonHeight * 0.48f);
-	return juce::Font (juce::FontOptions (h).withStyle ("Bold"));
-}
-
-juce::Font CABTRAudioProcessorEditor::MinimalLNF::getAlertWindowMessageFont()
-{
-	auto f = juce::LookAndFeel_V4::getAlertWindowMessageFont();
-	f.setBold (true);
-	return f;
-}
-
-juce::Font CABTRAudioProcessorEditor::MinimalLNF::getLabelFont (juce::Label& label)
-{
-	auto f = label.getFont();
-	if (f.getHeight() <= 0.0f)
-	{
-		const float h = juce::jlimit (12.0f, 40.0f, (float) juce::jmax (12, label.getHeight() - 6));
-		f = juce::Font (juce::FontOptions (h).withStyle ("Bold"));
-	}
-	else
-	{
-		f.setBold (true);
-	}
-	return f;
-}
-
-juce::Font CABTRAudioProcessorEditor::MinimalLNF::getSliderPopupFont (juce::Slider&)
-{
-	return makeOverlayDisplayFont();
-}
-
-juce::Rectangle<int> CABTRAudioProcessorEditor::MinimalLNF::getTooltipBounds (const juce::String& tipText,
-                                                                               juce::Point<int> screenPos,
-                                                                               juce::Rectangle<int> parentArea)
-{
-	const auto f = makeOverlayDisplayFont();
-	const int h = juce::jmax (UiMetrics::tooltipMinHeight,
-	                          (int) std::ceil (f.getHeight() * UiMetrics::tooltipHeightScale));
-
-	const int anchorOffsetX = juce::jmax (8, (int) std::round ((double) h * UiMetrics::tooltipAnchorXRatio));
-	const int anchorOffsetY = juce::jmax (10, (int) std::round ((double) h * UiMetrics::tooltipAnchorYRatio));
-	const int parentMargin = juce::jmax (2, (int) std::round ((double) h * UiMetrics::tooltipParentMarginRatio));
-	const int widthPad = juce::jmax (16, (int) std::round (f.getHeight() * UiMetrics::tooltipWidthPadFontRatio));
-
-	const int w = juce::jmax (UiMetrics::tooltipMinWidth, stringWidth (f, tipText) + widthPad);
-	auto r = juce::Rectangle<int> (screenPos.x + anchorOffsetX, screenPos.y + anchorOffsetY, w, h);
-	return r.constrainedWithin (parentArea.reduced (parentMargin));
-}
-
-void CABTRAudioProcessorEditor::MinimalLNF::drawTooltip (juce::Graphics& g,
-                                                          const juce::String& text,
-                                                          int width,
-                                                          int height)
-{
-	const auto f = makeOverlayDisplayFont();
-	const int h = juce::jmax (UiMetrics::tooltipMinHeight,
-	                          (int) std::ceil (f.getHeight() * UiMetrics::tooltipHeightScale));
-	const int textInsetX = juce::jmax (4, (int) std::round ((double) h * UiMetrics::tooltipTextInsetXRatio));
-	const int textInsetY = juce::jmax (1, (int) std::round ((double) h * UiMetrics::tooltipTextInsetYRatio));
-
-	drawOverlayPanel (g,
-	                  { 0, 0, width, height },
-	                  findColour (juce::TooltipWindow::backgroundColourId),
-	                  findColour (juce::TooltipWindow::outlineColourId));
-
-	g.setColour (findColour (juce::TooltipWindow::textColourId));
-	g.setFont (f);
-	g.drawFittedText (text,
-	                  textInsetX,
-	                  textInsetY,
-	                  juce::jmax (1, width - (textInsetX * 2)),
-	                  juce::jmax (1, height - (textInsetY * 2)),
-	                  juce::Justification::centred,
-	                  1);
-}
-
-//==============================================================================
-//  Static loader param-ID table
-//==============================================================================
+namespace BarSliderType { enum { HpFreq, LpFreq, Input, Output, Tilt, Start, End, Size, Offset, Pan, Fred, Pos, Reso, Variation, Mix, GlobalMix, GlobalOutput, LimThreshold }; }
+
+// ============================================================================
+//  kLoaderParams — per-loader parameter ID tables
+// ============================================================================
 const CABTRAudioProcessorEditor::LoaderParamIds CABTRAudioProcessorEditor::kLoaderParams[3] =
 {
 	{ // A
 		CABTRAudioProcessor::kParamEnableA,
+		CABTRAudioProcessor::kParamLoaderTypeA,
 		CABTRAudioProcessor::kParamHpFreqA, CABTRAudioProcessor::kParamLpFreqA, CABTRAudioProcessor::kParamInA, CABTRAudioProcessor::kParamOutA, CABTRAudioProcessor::kParamTiltA,
-		CABTRAudioProcessor::kParamStartA,  CABTRAudioProcessor::kParamEndA,    CABTRAudioProcessor::kParamSizeA,
-		CABTRAudioProcessor::kParamDelayA,  CABTRAudioProcessor::kParamPanA,    CABTRAudioProcessor::kParamFredA, CABTRAudioProcessor::kParamPosA, CABTRAudioProcessor::kParamResoA,
+		CABTRAudioProcessor::kParamHpOnA, CABTRAudioProcessor::kParamLpOnA, CABTRAudioProcessor::kParamHpSlopeA, CABTRAudioProcessor::kParamLpSlopeA,
+		CABTRAudioProcessor::kParamStartA, CABTRAudioProcessor::kParamEndA, CABTRAudioProcessor::kParamSizeA,
+		CABTRAudioProcessor::kParamOffsetA, CABTRAudioProcessor::kParamPanA, CABTRAudioProcessor::kParamFredA, CABTRAudioProcessor::kParamPosA, CABTRAudioProcessor::kParamResoA,
 		CABTRAudioProcessor::kParamVariationA,
-		CABTRAudioProcessor::kParamInvA,    CABTRAudioProcessor::kParamNormA,   CABTRAudioProcessor::kParamRvsA,  CABTRAudioProcessor::kParamExpA, CABTRAudioProcessor::kParamChaosA, CABTRAudioProcessor::kParamChaosFilterA,
+		CABTRAudioProcessor::kParamInvA, CABTRAudioProcessor::kParamNormA, CABTRAudioProcessor::kParamEnvA, CABTRAudioProcessor::kParamEnvAtkA, CABTRAudioProcessor::kParamEnvRlsA,
+		CABTRAudioProcessor::kParamRvsA, CABTRAudioProcessor::kParamExpA, CABTRAudioProcessor::kParamChaosA, CABTRAudioProcessor::kParamChaosFilterA,
+		CABTRAudioProcessor::kParamExpOrderA, CABTRAudioProcessor::kParamExpRatioA, CABTRAudioProcessor::kParamExpThreshA, CABTRAudioProcessor::kParamExpKneeA,
+		CABTRAudioProcessor::kParamExpAtkA, CABTRAudioProcessor::kParamExpRelA, CABTRAudioProcessor::kParamExpScHpA, CABTRAudioProcessor::kParamExpScLpA,
+		CABTRAudioProcessor::kParamExpScHpOnA, CABTRAudioProcessor::kParamExpScLpOnA, CABTRAudioProcessor::kParamExpScHpSlopeA, CABTRAudioProcessor::kParamExpScLpSlopeA,
+		CABTRAudioProcessor::kParamExpScGainA,
 		CABTRAudioProcessor::kParamChaosAmtA, CABTRAudioProcessor::kParamChaosSpdA,
 		CABTRAudioProcessor::kParamChaosAmtFilterA, CABTRAudioProcessor::kParamChaosSpdFilterA,
 		CABTRAudioProcessor::kParamModeInA, CABTRAudioProcessor::kParamModeOutA, CABTRAudioProcessor::kParamSumBusA, CABTRAudioProcessor::kParamFilterPosA, CABTRAudioProcessor::kParamMixA
 	},
 	{ // B
 		CABTRAudioProcessor::kParamEnableB,
+		CABTRAudioProcessor::kParamLoaderTypeB,
 		CABTRAudioProcessor::kParamHpFreqB, CABTRAudioProcessor::kParamLpFreqB, CABTRAudioProcessor::kParamInB, CABTRAudioProcessor::kParamOutB, CABTRAudioProcessor::kParamTiltB,
-		CABTRAudioProcessor::kParamStartB,  CABTRAudioProcessor::kParamEndB,    CABTRAudioProcessor::kParamSizeB,
-		CABTRAudioProcessor::kParamDelayB,  CABTRAudioProcessor::kParamPanB,    CABTRAudioProcessor::kParamFredB, CABTRAudioProcessor::kParamPosB, CABTRAudioProcessor::kParamResoB,
+		CABTRAudioProcessor::kParamHpOnB, CABTRAudioProcessor::kParamLpOnB, CABTRAudioProcessor::kParamHpSlopeB, CABTRAudioProcessor::kParamLpSlopeB,
+		CABTRAudioProcessor::kParamStartB, CABTRAudioProcessor::kParamEndB, CABTRAudioProcessor::kParamSizeB,
+		CABTRAudioProcessor::kParamOffsetB, CABTRAudioProcessor::kParamPanB, CABTRAudioProcessor::kParamFredB, CABTRAudioProcessor::kParamPosB, CABTRAudioProcessor::kParamResoB,
 		CABTRAudioProcessor::kParamVariationB,
-		CABTRAudioProcessor::kParamInvB,    CABTRAudioProcessor::kParamNormB,   CABTRAudioProcessor::kParamRvsB,  CABTRAudioProcessor::kParamExpB, CABTRAudioProcessor::kParamChaosB, CABTRAudioProcessor::kParamChaosFilterB,
+		CABTRAudioProcessor::kParamInvB, CABTRAudioProcessor::kParamNormB, CABTRAudioProcessor::kParamEnvB, CABTRAudioProcessor::kParamEnvAtkB, CABTRAudioProcessor::kParamEnvRlsB,
+		CABTRAudioProcessor::kParamRvsB, CABTRAudioProcessor::kParamExpB, CABTRAudioProcessor::kParamChaosB, CABTRAudioProcessor::kParamChaosFilterB,
+		CABTRAudioProcessor::kParamExpOrderB, CABTRAudioProcessor::kParamExpRatioB, CABTRAudioProcessor::kParamExpThreshB, CABTRAudioProcessor::kParamExpKneeB,
+		CABTRAudioProcessor::kParamExpAtkB, CABTRAudioProcessor::kParamExpRelB, CABTRAudioProcessor::kParamExpScHpB, CABTRAudioProcessor::kParamExpScLpB,
+		CABTRAudioProcessor::kParamExpScHpOnB, CABTRAudioProcessor::kParamExpScLpOnB, CABTRAudioProcessor::kParamExpScHpSlopeB, CABTRAudioProcessor::kParamExpScLpSlopeB,
+		CABTRAudioProcessor::kParamExpScGainB,
 		CABTRAudioProcessor::kParamChaosAmtB, CABTRAudioProcessor::kParamChaosSpdB,
 		CABTRAudioProcessor::kParamChaosAmtFilterB, CABTRAudioProcessor::kParamChaosSpdFilterB,
 		CABTRAudioProcessor::kParamModeInB, CABTRAudioProcessor::kParamModeOutB, CABTRAudioProcessor::kParamSumBusB, CABTRAudioProcessor::kParamFilterPosB, CABTRAudioProcessor::kParamMixB
 	},
 	{ // C
 		CABTRAudioProcessor::kParamEnableC,
+		CABTRAudioProcessor::kParamLoaderTypeC,
 		CABTRAudioProcessor::kParamHpFreqC, CABTRAudioProcessor::kParamLpFreqC, CABTRAudioProcessor::kParamInC, CABTRAudioProcessor::kParamOutC, CABTRAudioProcessor::kParamTiltC,
-		CABTRAudioProcessor::kParamStartC,  CABTRAudioProcessor::kParamEndC,    CABTRAudioProcessor::kParamSizeC,
-		CABTRAudioProcessor::kParamDelayC,  CABTRAudioProcessor::kParamPanC,    CABTRAudioProcessor::kParamFredC, CABTRAudioProcessor::kParamPosC, CABTRAudioProcessor::kParamResoC,
+		CABTRAudioProcessor::kParamHpOnC, CABTRAudioProcessor::kParamLpOnC, CABTRAudioProcessor::kParamHpSlopeC, CABTRAudioProcessor::kParamLpSlopeC,
+		CABTRAudioProcessor::kParamStartC, CABTRAudioProcessor::kParamEndC, CABTRAudioProcessor::kParamSizeC,
+		CABTRAudioProcessor::kParamOffsetC, CABTRAudioProcessor::kParamPanC, CABTRAudioProcessor::kParamFredC, CABTRAudioProcessor::kParamPosC, CABTRAudioProcessor::kParamResoC,
 		CABTRAudioProcessor::kParamVariationC,
-		CABTRAudioProcessor::kParamInvC,    CABTRAudioProcessor::kParamNormC,   CABTRAudioProcessor::kParamRvsC,  CABTRAudioProcessor::kParamExpC, CABTRAudioProcessor::kParamChaosC, CABTRAudioProcessor::kParamChaosFilterC,
+		CABTRAudioProcessor::kParamInvC, CABTRAudioProcessor::kParamNormC, CABTRAudioProcessor::kParamEnvC, CABTRAudioProcessor::kParamEnvAtkC, CABTRAudioProcessor::kParamEnvRlsC,
+		CABTRAudioProcessor::kParamRvsC, CABTRAudioProcessor::kParamExpC, CABTRAudioProcessor::kParamChaosC, CABTRAudioProcessor::kParamChaosFilterC,
+		CABTRAudioProcessor::kParamExpOrderC, CABTRAudioProcessor::kParamExpRatioC, CABTRAudioProcessor::kParamExpThreshC, CABTRAudioProcessor::kParamExpKneeC,
+		CABTRAudioProcessor::kParamExpAtkC, CABTRAudioProcessor::kParamExpRelC, CABTRAudioProcessor::kParamExpScHpC, CABTRAudioProcessor::kParamExpScLpC,
+		CABTRAudioProcessor::kParamExpScHpOnC, CABTRAudioProcessor::kParamExpScLpOnC, CABTRAudioProcessor::kParamExpScHpSlopeC, CABTRAudioProcessor::kParamExpScLpSlopeC,
+		CABTRAudioProcessor::kParamExpScGainC,
 		CABTRAudioProcessor::kParamChaosAmtC, CABTRAudioProcessor::kParamChaosSpdC,
 		CABTRAudioProcessor::kParamChaosAmtFilterC, CABTRAudioProcessor::kParamChaosSpdFilterC,
 		CABTRAudioProcessor::kParamModeInC, CABTRAudioProcessor::kParamModeOutC, CABTRAudioProcessor::kParamSumBusC, CABTRAudioProcessor::kParamFilterPosC, CABTRAudioProcessor::kParamMixC
 	}
 };
 
-//==============================================================================
-//  Loader ref accessors
-//==============================================================================
+// ============================================================================
+//  getLoaderRefs — returns per-loader UI component references
+// ============================================================================
 CABTRAudioProcessorEditor::LoaderRefs CABTRAudioProcessorEditor::getLoaderRefs (int i)
 {
-	static const char* kLabels[] = { "A", "B", "C" };
 	switch (i)
 	{
-	case 1: return { enableButtonB, browseButtonB, fileDisplayB,
-	                 hpFreqSliderB, lpFreqSliderB, inSliderB, outSliderB, tiltSliderB, startSliderB, endSliderB,
-	                 sizeSliderB, delaySliderB, panSliderB, fredSliderB, posSliderB, resoSliderB, variationSliderB,
-	                 invButtonB, normButtonB, rvsButtonB, expButtonB, chaosButtonB, chaosFilterButtonB, chaosDisplayB, chaosFilterDisplayB, expDisplayB,
-	                 modeInComboB, modeOutComboB, sumBusComboB, filterPosComboB, filterBarB_, mixSliderB };
-	case 2: return { enableButtonC, browseButtonC, fileDisplayC,
-	                 hpFreqSliderC, lpFreqSliderC, inSliderC, outSliderC, tiltSliderC, startSliderC, endSliderC,
-	                 sizeSliderC, delaySliderC, panSliderC, fredSliderC, posSliderC, resoSliderC, variationSliderC,
-	                 invButtonC, normButtonC, rvsButtonC, expButtonC, chaosButtonC, chaosFilterButtonC, chaosDisplayC, chaosFilterDisplayC, expDisplayC,
-	                 modeInComboC, modeOutComboC, sumBusComboC, filterPosComboC, filterBarC_, mixSliderC };
-	default: return { enableButtonA, browseButtonA, fileDisplayA,
-	                  hpFreqSliderA, lpFreqSliderA, inSliderA, outSliderA, tiltSliderA, startSliderA, endSliderA,
-	                  sizeSliderA, delaySliderA, panSliderA, fredSliderA, posSliderA, resoSliderA, variationSliderA,
-	                  invButtonA, normButtonA, rvsButtonA, expButtonA, chaosButtonA, chaosFilterButtonA, chaosDisplayA, chaosFilterDisplayA, expDisplayA,
-	                  modeInComboA, modeOutComboA, sumBusComboA, filterPosComboA, filterBarA_, mixSliderA };
+		case 1: return { enableButtonB,   loaderTypeComboB, browseButtonB, fileDisplayB,
+		                 hpFreqSliderB,  lpFreqSliderB,  inSliderB,  outSliderB,  tiltSliderB,
+		                 startSliderB,   endSliderB,     sizeSliderB, offsetSliderB, panSliderB, fredSliderB, posSliderB, resoSliderB, variationSliderB,
+		                 invButtonB, normButtonB, envButtonB, rvsButtonB, expButtonB, chaosButtonB, chaosFilterButtonB,
+		                 envDisplayB, chaosDisplayB, chaosFilterDisplayB, expDisplayB,
+		                 modeInComboB, modeOutComboB, sumBusComboB, filterPosComboB, filterBarB_, mixSliderB };
+		case 2: return { enableButtonC,   loaderTypeComboC, browseButtonC, fileDisplayC,
+		                 hpFreqSliderC,  lpFreqSliderC,  inSliderC,  outSliderC,  tiltSliderC,
+		                 startSliderC,   endSliderC,     sizeSliderC, offsetSliderC, panSliderC, fredSliderC, posSliderC, resoSliderC, variationSliderC,
+		                 invButtonC, normButtonC, envButtonC, rvsButtonC, expButtonC, chaosButtonC, chaosFilterButtonC,
+		                 envDisplayC, chaosDisplayC, chaosFilterDisplayC, expDisplayC,
+		                 modeInComboC, modeOutComboC, sumBusComboC, filterPosComboC, filterBarC_, mixSliderC };
+		default: return { enableButtonA,   loaderTypeComboA, browseButtonA, fileDisplayA,
+		                  hpFreqSliderA,  lpFreqSliderA,  inSliderA,  outSliderA,  tiltSliderA,
+		                  startSliderA,   endSliderA,     sizeSliderA, offsetSliderA, panSliderA, fredSliderA, posSliderA, resoSliderA, variationSliderA,
+		                  invButtonA, normButtonA, envButtonA, rvsButtonA, expButtonA, chaosButtonA, chaosFilterButtonA,
+		                  envDisplayA, chaosDisplayA, chaosFilterDisplayA, expDisplayA,
+		                  modeInComboA, modeOutComboA, sumBusComboA, filterPosComboA, filterBarA_, mixSliderA };
 	}
 }
 
+TR::LoaderPanelSpec CABTRAudioProcessorEditor::describeLoaderPanelSpec (int index)
+{
+	auto r = getLoaderRefs (index);
+	auto& clear = index == 1 ? irClearButtonB : (index == 2 ? irClearButtonC : irClearButtonA);
+
+	TR::LoaderPanelSpec spec;
+	spec.kind = TR::LoaderPanelKind::Cab;
+	spec.loaderIndex = juce::jlimit (0, 2, index);
+
+	spec.rows.push_back (TR::loaderPanelRow (TR::LoaderPanelView::collapsedMain, TR::LoaderPanelRowKind::header, "cab-header",
+		{ TR::loaderPanelComponent (TR::LoaderPanelComponentRole::enable, r.enableBtn, "enable"),
+		  TR::loaderPanelComponent (TR::LoaderPanelComponentRole::type, r.loaderType, "loaderType") }));
+	spec.rows.push_back (TR::loaderPanelRow (TR::LoaderPanelView::collapsedMain, TR::LoaderPanelRowKind::file, "cab-file",
+		{ TR::loaderPanelComponent (TR::LoaderPanelComponentRole::fileDisplay, r.fileDisp, "fileDisplay"),
+		  TR::loaderPanelComponent (TR::LoaderPanelComponentRole::clear, clear, "clear") }));
+	spec.rows.push_back (TR::loaderPanelRow (TR::LoaderPanelView::collapsedMain, TR::LoaderPanelRowKind::buttonStrip, "cab-button-strip",
+		{ TR::loaderPanelComponent (TR::LoaderPanelComponentRole::fileBrowse, r.browseBtn, "browse"),
+		  TR::loaderPanelComponent (TR::LoaderPanelComponentRole::inv, r.inv, "inv"),
+		  TR::loaderPanelComponent (TR::LoaderPanelComponentRole::norm, r.norm, "norm"),
+		  TR::loaderPanelComponent (TR::LoaderPanelComponentRole::env, r.env, "env"),
+		  TR::loaderPanelComponent (TR::LoaderPanelComponentRole::reverse, r.rvs, "rvs"),
+		  TR::loaderPanelComponent (TR::LoaderPanelComponentRole::exp, r.exp, "exp"),
+		  TR::loaderPanelComponent (TR::LoaderPanelComponentRole::chaos, r.chaos, "chaos"),
+		  TR::loaderPanelComponent (TR::LoaderPanelComponentRole::chaosFilter, r.chaosFilter, "chaosFilter") }));
+	spec.rows.push_back (TR::loaderPanelRow (TR::LoaderPanelView::collapsedMain, TR::LoaderPanelRowKind::toggleBar, "cab-toggle-bar",
+		{ TR::loaderPanelComponent (TR::LoaderPanelComponentRole::filter, r.filterBar, "filterBar") }));
+	spec.rows.push_back (TR::loaderPanelRow (TR::LoaderPanelView::collapsedMain, TR::LoaderPanelRowKind::sliderSingle, "cab-mix",
+		{ TR::loaderPanelComponent (TR::LoaderPanelComponentRole::mix, r.mix, "mix") }));
+
+	spec.rows.push_back (TR::loaderPanelRow (TR::LoaderPanelView::expandedIo, TR::LoaderPanelRowKind::sliderPair, "cab-hp-lp",
+		{ TR::loaderPanelComponent (TR::LoaderPanelComponentRole::hp, r.hp, "hp"),
+		  TR::loaderPanelComponent (TR::LoaderPanelComponentRole::lp, r.lp, "lp") }));
+	spec.rows.push_back (TR::loaderPanelRow (TR::LoaderPanelView::expandedIo, TR::LoaderPanelRowKind::sliderPair, "cab-in-out",
+		{ TR::loaderPanelComponent (TR::LoaderPanelComponentRole::in, r.in, "in"),
+		  TR::loaderPanelComponent (TR::LoaderPanelComponentRole::out, r.out, "out") }));
+	spec.rows.push_back (TR::loaderPanelRow (TR::LoaderPanelView::expandedIo, TR::LoaderPanelRowKind::sliderSingle, "cab-tilt",
+		{ TR::loaderPanelComponent (TR::LoaderPanelComponentRole::tilt, r.tilt, "tilt") }));
+	spec.rows.push_back (TR::loaderPanelRow (TR::LoaderPanelView::expandedIo, TR::LoaderPanelRowKind::sliderPair, "cab-start-end",
+		{ TR::loaderPanelComponent (TR::LoaderPanelComponentRole::start, r.start, "start"),
+		  TR::loaderPanelComponent (TR::LoaderPanelComponentRole::end, r.end, "end") }));
+	spec.rows.push_back (TR::loaderPanelRow (TR::LoaderPanelView::expandedIo, TR::LoaderPanelRowKind::sliderPair, "cab-size-offset",
+		{ TR::loaderPanelComponent (TR::LoaderPanelComponentRole::size, r.size, "size"),
+		  TR::loaderPanelComponent (TR::LoaderPanelComponentRole::offset, r.offset, "offset") }));
+	spec.rows.push_back (TR::loaderPanelRow (TR::LoaderPanelView::expandedIo, TR::LoaderPanelRowKind::sliderPair, "cab-pan-fred",
+		{ TR::loaderPanelComponent (TR::LoaderPanelComponentRole::pan, r.pan, "pan"),
+		  TR::loaderPanelComponent (TR::LoaderPanelComponentRole::fred, r.fred, "fred") }));
+	spec.rows.push_back (TR::loaderPanelRow (TR::LoaderPanelView::expandedIo, TR::LoaderPanelRowKind::sliderPair, "cab-pos-reso",
+		{ TR::loaderPanelComponent (TR::LoaderPanelComponentRole::pos, r.pos, "pos"),
+		  TR::loaderPanelComponent (TR::LoaderPanelComponentRole::reso, r.reso, "reso") }));
+	spec.rows.push_back (TR::loaderPanelRow (TR::LoaderPanelView::expandedIo, TR::LoaderPanelRowKind::sliderSingle, "cab-variation",
+		{ TR::loaderPanelComponent (TR::LoaderPanelComponentRole::variation, r.variation, "variation") }));
+	spec.rows.push_back (TR::loaderPanelRow (TR::LoaderPanelView::expandedIo, TR::LoaderPanelRowKind::toggleRow, "cab-labels",
+		{ TR::loaderPanelComponent (TR::LoaderPanelComponentRole::chaosLabel, r.chaosDisp, "chaosLabel"),
+		  TR::loaderPanelComponent (TR::LoaderPanelComponentRole::chaosFilterLabel, r.chaosFilterDisp, "chaosFilterLabel"),
+		  TR::loaderPanelComponent (TR::LoaderPanelComponentRole::envLabel, r.envDisp, "envLabel"),
+		  TR::loaderPanelComponent (TR::LoaderPanelComponentRole::expLabel, r.expDisp, "expLabel") }));
+	spec.rows.push_back (TR::loaderPanelRow (TR::LoaderPanelView::expandedIo, TR::LoaderPanelRowKind::comboGrid, "cab-routing",
+		{ TR::loaderPanelComponent (TR::LoaderPanelComponentRole::modeIn, r.modeIn, "modeIn"),
+		  TR::loaderPanelComponent (TR::LoaderPanelComponentRole::modeOut, r.modeOut, "modeOut"),
+		  TR::loaderPanelComponent (TR::LoaderPanelComponentRole::sumBus, r.sumBus, "sumBus"),
+		  TR::loaderPanelComponent (TR::LoaderPanelComponentRole::filterPos, r.filterPos, "filterPos") }));
+	spec.rows.push_back (TR::loaderPanelRow (TR::LoaderPanelView::expandedIo, TR::LoaderPanelRowKind::filterBar, "cab-filter",
+		{ TR::loaderPanelComponent (TR::LoaderPanelComponentRole::filter, r.filterBar, "filter") }));
+	spec.rows.push_back (TR::loaderPanelRow (TR::LoaderPanelView::expandedIo, TR::LoaderPanelRowKind::sliderSingle, "cab-expanded-mix",
+		{ TR::loaderPanelComponent (TR::LoaderPanelComponentRole::mix, r.mix, "mix") }));
+
+	return spec;
+}
+
+// ============================================================================
+//  getAttachRefs — returns per-loader parameter attachment references
+// ============================================================================
 CABTRAudioProcessorEditor::AttachRefs CABTRAudioProcessorEditor::getAttachRefs (int i)
 {
 	switch (i)
 	{
-		case 1: return { enableAttachB,
-		                 hpFreqAttachB, lpFreqAttachB, inAttachB, outAttachB, tiltAttachB, startAttachB, endAttachB,
-		                 sizeAttachB, delayAttachB, panAttachB, fredAttachB, posAttachB, resoAttachB, variationAttachB,
-		                 invAttachB, normAttachB, rvsAttachB, expAttachB, chaosAttachB, chaosFilterAttachB,
-		                 modeInAttachB, modeOutAttachB, sumBusAttachB, filterPosAttachB, mixAttachB };
-		case 2: return { enableAttachC,
-		                 hpFreqAttachC, lpFreqAttachC, inAttachC, outAttachC, tiltAttachC, startAttachC, endAttachC,
-		                 sizeAttachC, delayAttachC, panAttachC, fredAttachC, posAttachC, resoAttachC, variationAttachC,
-		                 invAttachC, normAttachC, rvsAttachC, expAttachC, chaosAttachC, chaosFilterAttachC,
-		                 modeInAttachC, modeOutAttachC, sumBusAttachC, filterPosAttachC, mixAttachC };
-		default: return { enableAttachA,
-		                  hpFreqAttachA, lpFreqAttachA, inAttachA, outAttachA, tiltAttachA, startAttachA, endAttachA,
-		                  sizeAttachA, delayAttachA, panAttachA, fredAttachA, posAttachA, resoAttachA, variationAttachA,
-		                  invAttachA, normAttachA, rvsAttachA, expAttachA, chaosAttachA, chaosFilterAttachA,
-		                  modeInAttachA, modeOutAttachA, sumBusAttachA, filterPosAttachA, mixAttachA };
+		case 1: return { enableAttachB,       loaderTypeAttachB,
+		                 hpFreqAttachB,       lpFreqAttachB,       inAttachB,       outAttachB,       tiltAttachB,
+		                 startAttachB,        endAttachB,          sizeAttachB,     offsetAttachB,    panAttachB,
+		                 fredAttachB,         posAttachB,          resoAttachB,     variationAttachB,
+		                 invAttachB,          normAttachB,         envAttachB,      rvsAttachB,      expAttachB,      chaosAttachB, chaosFilterAttachB,
+		                 modeInAttachB,       modeOutAttachB,      sumBusAttachB,   filterPosAttachB,
+		                 mixAttachB };
+		case 2: return { enableAttachC,       loaderTypeAttachC,
+		                 hpFreqAttachC,       lpFreqAttachC,       inAttachC,       outAttachC,       tiltAttachC,
+		                 startAttachC,        endAttachC,          sizeAttachC,     offsetAttachC,    panAttachC,
+		                 fredAttachC,         posAttachC,          resoAttachC,     variationAttachC,
+		                 invAttachC,          normAttachC,         envAttachC,      rvsAttachC,      expAttachC,      chaosAttachC, chaosFilterAttachC,
+		                 modeInAttachC,       modeOutAttachC,      sumBusAttachC,   filterPosAttachC,
+		                 mixAttachC };
+		default: return { enableAttachA,       loaderTypeAttachA,
+		                  hpFreqAttachA,       lpFreqAttachA,       inAttachA,       outAttachA,       tiltAttachA,
+		                  startAttachA,        endAttachA,          sizeAttachA,     offsetAttachA,    panAttachA,
+		                  fredAttachA,         posAttachA,          resoAttachA,     variationAttachA,
+		                  invAttachA,          normAttachA,         envAttachA,      rvsAttachA,      expAttachA,      chaosAttachA, chaosFilterAttachA,
+		                  modeInAttachA,       modeOutAttachA,      sumBusAttachA,   filterPosAttachA,
+		                  mixAttachA };
 	}
 }
 
-//==============================================================================
-//  setupLoaderUI - unified per-loader component initialisation
-//==============================================================================
+// ============================================================================
+//  setupLoaderUI — per-loader component initialisation
+// ============================================================================
 void CABTRAudioProcessorEditor::setupLoaderUI (int loaderIndex, LoaderRefs r,
                                                 const char* chaosAmtId, const char* chaosSpdId)
 {
@@ -1607,21 +611,8 @@ void CABTRAudioProcessorEditor::setupLoaderUI (int loaderIndex, LoaderRefs r,
 	r.enableBtn.setButtonText ("ENABLE " + suffix);
 	r.enableBtn.addListener (this);
 
-	addAndMakeVisible (r.browseBtn);
-	r.browseBtn.setOwner (this, loaderIndex);
-	r.browseBtn.addListener (this);
-	r.browseBtn.setColour (juce::TextButton::buttonColourId, activeScheme.bg);
-
-	addAndMakeVisible (r.fileDisp);
-	r.fileDisp.setOwner (this, loaderIndex);
-	r.fileDisp.setText ("No file loaded", juce::dontSendNotification);
-	r.fileDisp.setJustificationType (juce::Justification::centred);
-	r.fileDisp.setFont (juce::Font (juce::FontOptions (16.0f).withStyle ("Bold")));
-	r.fileDisp.setMinimumHorizontalScale (0.55f);
-	r.fileDisp.setInterceptsMouseClicks (true, false);
-
-	using ST = BarSlider::Type;
-	auto setupSlider = [this] (BarSlider& slider, const juce::String& /*tooltip*/, ST type) {
+	using ST = int;
+	auto setupSlider = [this] (BarSlider& slider, ST type) {
 		addAndMakeVisible (slider);
 		slider.setOwner (this);
 		slider.setType (type);
@@ -1629,37 +620,42 @@ void CABTRAudioProcessorEditor::setupLoaderUI (int loaderIndex, LoaderRefs r,
 		slider.addListener (this);
 	};
 
-	setupSlider (r.hp,    "HP Filter " + suffix,                       ST::HpFreq);
-	setupSlider (r.lp,    "LP Filter " + suffix,                       ST::LpFreq);
-	setupSlider (r.in,    "Input Gain " + suffix,                      ST::Input);
-	setupSlider (r.out,   "Output Gain " + suffix,                     ST::Output);
-	setupSlider (r.tilt,  "Tilt EQ " + suffix + " (-6/+6 dB)",    ST::Tilt);
-	setupSlider (r.start, "IR Start Time " + suffix,                   ST::Start);
-	setupSlider (r.end,   "IR End Time " + suffix,                     ST::End);
-	setupSlider (r.size,  "Size " + suffix + " (25%-400%)",            ST::Size);
-	setupSlider (r.pan,   "Pan " + suffix + " (L-R)",                  ST::Pan);
-	setupSlider (r.fred,  "Angle " + suffix + " (off-axis mic simulation)", ST::Fred);
-	setupSlider (r.pos,   "Distance " + suffix + " (proximity/distance)",   ST::Pos);
-	setupSlider (r.reso,  "Resonance " + suffix + " (0%-200%)",        ST::Reso);
-	setupSlider (r.variation, "Variation " + suffix + " (cab/mic drift)", ST::Variation);
-	setupSlider (r.delay, "Delay " + suffix + " (0-1000ms)",           ST::Delay);
+	setupSlider (r.hp,         BarSliderType::HpFreq);
+	setupSlider (r.lp,         BarSliderType::LpFreq);
+	setupSlider (r.in,         BarSliderType::Input);
+	setupSlider (r.out,        BarSliderType::Output);
+	setupSlider (r.tilt,       BarSliderType::Tilt);
+	setupSlider (r.start,      BarSliderType::Start);
+	setupSlider (r.end,        BarSliderType::End);
+	setupSlider (r.size,       BarSliderType::Size);
+	setupSlider (r.offset,     BarSliderType::Offset);
+	r.offset.setAllowNumericPopup (false);
+	setupSlider (r.pan,        BarSliderType::Pan);
+	setupSlider (r.fred,       BarSliderType::Fred);
+	setupSlider (r.pos,        BarSliderType::Pos);
+	setupSlider (r.reso,       BarSliderType::Reso);
+	setupSlider (r.variation,  BarSliderType::Variation);
 
-	addAndMakeVisible (r.inv);   r.inv.setButtonText ("INV");            r.inv.addListener (this);
-	addAndMakeVisible (r.norm);  r.norm.setButtonText ("NRM");           r.norm.addListener (this);
-	addAndMakeVisible (r.rvs);   r.rvs.setButtonText ("RVS");           r.rvs.addListener (this);
-	addAndMakeVisible (r.exp);   r.exp.setButtonText ("EXP");           r.exp.addListener (this);
-	r.exp.addMouseListener (this, false);
+	// Toggle buttons
+	addAndMakeVisible (r.inv);   r.inv.setButtonText ("INV");   r.inv.addListener (this);
+	addAndMakeVisible (r.norm);  r.norm.setButtonText ("NORM"); r.norm.addListener (this);
+	addAndMakeVisible (r.env);   r.env.setButtonText ("ENV");   r.env.addListener (this);
+	addAndMakeVisible (r.rvs);   r.rvs.setButtonText ("RVS");   r.rvs.addListener (this);
+	r.inv.setTooltip ({}); r.norm.setTooltip ({}); r.env.setTooltip ({}); r.rvs.setTooltip ({});
+
 	addAndMakeVisible (r.chaos); r.chaos.setButtonText ("CHSD"); r.chaos.addListener (this);
 	r.chaos.addMouseListener (this, false);
 	addAndMakeVisible (r.chaosFilter); r.chaosFilter.setButtonText ("CHSF"); r.chaosFilter.addListener (this);
 	r.chaosFilter.addMouseListener (this, false);
 
+	// Chaos/Envelope/Expander display labels
 	{
 		const auto& ids = kLoaderParams[juce::jlimit (0, 2, loaderIndex)];
 		const float savedAmtD = audioProcessor.getValueTreeState().getRawParameterValue (chaosAmtId)->load();
 		const float savedSpdD = audioProcessor.getValueTreeState().getRawParameterValue (chaosSpdId)->load();
 		const float savedAmtF = audioProcessor.getValueTreeState().getRawParameterValue (ids.chaosAmtFilter)->load();
 		const float savedSpdF = audioProcessor.getValueTreeState().getRawParameterValue (ids.chaosSpdFilter)->load();
+
 		r.chaos.setTooltip ({});
 		r.chaosFilter.setTooltip ({});
 		r.chaosDisp.setText ("", juce::dontSendNotification);
@@ -1670,6 +666,7 @@ void CABTRAudioProcessorEditor::setupLoaderUI (int loaderIndex, LoaderRefs r,
 		r.chaosDisp.setColour (juce::Label::outlineColourId, juce::Colours::transparentBlack);
 		r.chaosDisp.setOpaque (false);
 		addAndMakeVisible (r.chaosDisp);
+
 		r.chaosFilterDisp.setText ("", juce::dontSendNotification);
 		r.chaosFilterDisp.setInterceptsMouseClicks (true, false);
 		r.chaosFilterDisp.addMouseListener (this, false);
@@ -1678,8 +675,24 @@ void CABTRAudioProcessorEditor::setupLoaderUI (int loaderIndex, LoaderRefs r,
 		r.chaosFilterDisp.setColour (juce::Label::outlineColourId, juce::Colours::transparentBlack);
 		r.chaosFilterDisp.setOpaque (false);
 		addAndMakeVisible (r.chaosFilterDisp);
+
+		// ENV label + tooltip
+		const float savedEnvAtk = audioProcessor.getValueTreeState().getRawParameterValue (ids.envAtk)->load();
+		const float savedEnvRls = audioProcessor.getValueTreeState().getRawParameterValue (ids.envRls)->load();
+		r.env.setTooltip ({});
+		r.envDisp.setText ("", juce::dontSendNotification);
+		r.envDisp.setInterceptsMouseClicks (true, false);
+		r.envDisp.addMouseListener (this, false);
+		r.envDisp.setTooltip (formatEnvTooltip (savedEnvAtk, savedEnvRls));
+		r.envDisp.setColour (juce::Label::backgroundColourId, juce::Colours::transparentBlack);
+		r.envDisp.setColour (juce::Label::outlineColourId, juce::Colours::transparentBlack);
+		r.envDisp.setOpaque (false);
+		addAndMakeVisible (r.envDisp);
 	}
 
+	// EXP button + label
+	addAndMakeVisible (r.exp); r.exp.setButtonText ("EXP"); r.exp.addListener (this);
+	r.exp.addMouseListener (this, false);
 	{
 		const auto& orderParamId = loaderIndex == 0 ? CABTRAudioProcessor::kParamExpOrderA
 		                         : loaderIndex == 1 ? CABTRAudioProcessor::kParamExpOrderB
@@ -1687,7 +700,7 @@ void CABTRAudioProcessorEditor::setupLoaderUI (int loaderIndex, LoaderRefs r,
 		const auto& ratioParamId = loaderIndex == 0 ? CABTRAudioProcessor::kParamExpRatioA
 		                         : loaderIndex == 1 ? CABTRAudioProcessor::kParamExpRatioB
 		                                            : CABTRAudioProcessor::kParamExpRatioC;
-		const bool  savedOrder = audioProcessor.getValueTreeState().getRawParameterValue (orderParamId)->load() >= 0.5f;
+		const bool savedOrder = audioProcessor.getValueTreeState().getRawParameterValue (orderParamId)->load() >= 0.5f;
 		const float savedRatio = audioProcessor.getValueTreeState().getRawParameterValue (ratioParamId)->load();
 		r.exp.setTooltip ({});
 		r.expDisp.setText ("", juce::dontSendNotification);
@@ -1700,11 +713,13 @@ void CABTRAudioProcessorEditor::setupLoaderUI (int loaderIndex, LoaderRefs r,
 		addAndMakeVisible (r.expDisp);
 	}
 
+	// Mode combos
 	auto setupModeCombo = [this] (juce::ComboBox& combo) {
 		addAndMakeVisible (combo);
 		combo.addItem ("L+R", 1);
-		combo.addItem ("MID", 2);
-		combo.addItem ("SIDE", 3);
+		combo.addItem ("M/S", 2);
+		combo.addItem ("MID", 3);
+		combo.addItem ("SIDE", 4);
 		combo.setJustificationType (juce::Justification::centred);
 		combo.setLookAndFeel (&lnf);
 		combo.addListener (this);
@@ -1712,95 +727,116 @@ void CABTRAudioProcessorEditor::setupLoaderUI (int loaderIndex, LoaderRefs r,
 	setupModeCombo (r.modeIn);
 	setupModeCombo (r.modeOut);
 
-	{
-		addAndMakeVisible (r.sumBus);
-		r.sumBus.addItem ("ST",  1);
-		r.sumBus.addItem (juce::String (juce::CharPointer_UTF8 ("\xe2\x86\x92")) + "M", 2);
-		r.sumBus.addItem (juce::String (juce::CharPointer_UTF8 ("\xe2\x86\x92")) + "S", 3);
-		r.sumBus.setJustificationType (juce::Justification::centred);
-		r.sumBus.setLookAndFeel (&lnf);
-		r.sumBus.addListener (this);
-	}
+	addAndMakeVisible (r.sumBus);
+	r.sumBus.addItem ("ST", 1);
+	r.sumBus.addItem (juce::String (juce::CharPointer_UTF8 ("\xe2\x86\x92")) + "M", 2);
+	r.sumBus.addItem (juce::String (juce::CharPointer_UTF8 ("\xe2\x86\x92")) + "S", 3);
+	r.sumBus.setJustificationType (juce::Justification::centred);
+	r.sumBus.setLookAndFeel (&lnf);
+	r.sumBus.addListener (this);
 
-	{
-		addAndMakeVisible (r.filterPos);
-		r.filterPos.addItem (juce::String::fromUTF8 ("F\xe2\x96\xbc T\xe2\x96\xbc"), 1);
-		r.filterPos.addItem (juce::String::fromUTF8 ("F\xe2\x96\xb2 T\xe2\x96\xb2"), 2);
-		r.filterPos.addItem (juce::String::fromUTF8 ("F\xe2\x96\xb2 T\xe2\x96\xbc"), 3);
-		r.filterPos.addItem (juce::String::fromUTF8 ("F\xe2\x96\xbc T\xe2\x96\xb2"), 4);
-		r.filterPos.setJustificationType (juce::Justification::centred);
-		r.filterPos.setLookAndFeel (&lnf);
-		r.filterPos.addListener (this);
-	}
+	addAndMakeVisible (r.filterPos);
+	r.filterPos.addItem (juce::String::fromUTF8 ("F\xe2\x96\xbc T\xe2\x96\xbc"), 1);
+	r.filterPos.addItem (juce::String::fromUTF8 ("F\xe2\x96\xb2 T\xe2\x96\xb2"), 2);
+	r.filterPos.addItem (juce::String::fromUTF8 ("F\xe2\x96\xb2 T\xe2\x96\xbc"), 3);
+	r.filterPos.addItem (juce::String::fromUTF8 ("F\xe2\x96\xbc T\xe2\x96\xb2"), 4);
+	r.filterPos.setJustificationType (juce::Justification::centred);
+	r.filterPos.setLookAndFeel (&lnf);
+	r.filterPos.addListener (this);
 
 	r.filterBar.setOwner (this, loaderIndex);
 	r.filterBar.setScheme (activeScheme);
 	addAndMakeVisible (r.filterBar);
 
-	setupSlider (r.mix, "Mix " + suffix + " (Dry/Wet)", ST::Mix);
+	setupSlider (r.mix, BarSliderType::Mix);
+
+	// Loader type combo
+	addAndMakeVisible (r.loaderType);
+	r.loaderType.addItem ("CLEAN", 1);
+	r.loaderType.addItem ("IR",    2);
+	r.loaderType.setJustificationType (juce::Justification::centred);
+	r.loaderType.setLookAndFeel (&lnf);
+	r.loaderType.addListener (this);
+
+	// IR file browse + label
+	addAndMakeVisible (r.browseBtn);
+	r.browseBtn.setButtonText ("...");
+	r.browseBtn.setOwner (this, loaderIndex);
+	r.browseBtn.setLookAndFeel (&lnf);
+	r.browseBtn.addListener (this);
+	r.browseBtn.setColour (juce::TextButton::buttonColourId, activeScheme.bg);
+	r.browseBtn.setTooltip ("No file loaded");
+
+	addAndMakeVisible (r.fileDisp);
+	r.fileDisp.setOwner (this, loaderIndex);
+	TR::configureLoaderFileLabel (r.fileDisp, activeScheme, "No file loaded", "Drop or browse a .wav IR");
+
+	TR::LoaderClearButton* clearButtons[] = { &irClearButtonA, &irClearButtonB, &irClearButtonC };
+	auto& irClear = *clearButtons[juce::jlimit (0, 2, loaderIndex)];
+	addAndMakeVisible (irClear);
+	irClear.setScheme (activeScheme);
+	irClear.addListener (this);
+	irClear.setTooltip ("Clear IR");
+	irClear.setVisible (false);
 }
 
-//==============================================================================
-//  createLoaderAttachments - unified per-loader param attachment wiring
-//==============================================================================
+// ============================================================================
+//  createLoaderAttachments — parameter attachment wiring
+// ============================================================================
 void CABTRAudioProcessorEditor::createLoaderAttachments (juce::AudioProcessorValueTreeState& params,
                                                           int loaderIndex,
                                                           LoaderRefs ui, AttachRefs a)
 {
-	const auto& ids = kLoaderParams[loaderIndex];
+	const auto& ids = kLoaderParams[juce::jlimit (0, 2, loaderIndex)];
 
-	a.enableAtt  = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>   (params, ids.enable,  ui.enableBtn);
-	a.hpAtt      = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>   (params, ids.hpFreq,  ui.hp);
-	a.lpAtt      = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>   (params, ids.lpFreq,  ui.lp);
-	a.inAtt      = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>   (params, ids.in,      ui.in);
-	a.outAtt     = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>   (params, ids.out,     ui.out);
-	a.tiltAtt    = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>   (params, ids.tilt,    ui.tilt);
-	a.startAtt   = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>   (params, ids.start,   ui.start);
-	a.endAtt     = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>   (params, ids.end,     ui.end);
-	a.sizeAtt    = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>   (params, ids.size,    ui.size);
-	a.delayAtt   = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>   (params, ids.delay,   ui.delay);
-	a.panAtt     = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>   (params, ids.pan,     ui.pan);
-	a.fredAtt    = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>   (params, ids.fred,    ui.fred);
-	a.posAtt     = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>   (params, ids.pos,     ui.pos);
-	a.resoAtt    = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>   (params, ids.reso,    ui.reso);
-	a.variationAtt = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (params, ids.variation, ui.variation);
-	a.invAtt     = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>   (params, ids.inv,     ui.inv);
-	a.normAtt    = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>   (params, ids.norm,    ui.norm);
-	a.rvsAtt     = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>   (params, ids.rvs,     ui.rvs);
-	a.expAtt     = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>   (params, ids.exp,     ui.exp);
-	a.chaosAtt   = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>   (params, ids.chaos,   ui.chaos);
-	a.chaosFilterAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (params, ids.chaosFilter, ui.chaosFilter);
-	a.modeInAtt  = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (params, ids.modeIn,  ui.modeIn);
-	a.modeOutAtt = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (params, ids.modeOut, ui.modeOut);
-	a.sumBusAtt  = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (params, ids.sumBus, ui.sumBus);
-	a.filterPosAtt = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (params, ids.filterPos, ui.filterPos);
-	a.mixAtt     = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>   (params, ids.mix,     ui.mix);
+	a.enableAtt     = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>   (params, ids.enable,     ui.enableBtn);
+	a.loaderTypeAtt = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (params, ids.loaderType, ui.loaderType);
+	a.hpAtt       = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>   (params, ids.hpFreq,    ui.hp);
+	a.lpAtt       = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>   (params, ids.lpFreq,    ui.lp);
+	a.inAtt       = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>   (params, ids.in,        ui.in);
+	a.outAtt      = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>   (params, ids.out,       ui.out);
+	a.tiltAtt     = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>   (params, ids.tilt,      ui.tilt);
+	a.startAtt    = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>   (params, ids.start,     ui.start);
+	a.endAtt      = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>   (params, ids.end,       ui.end);
+	a.sizeAtt     = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>   (params, ids.size,      ui.size);
+	a.offsetAtt   = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>   (params, ids.offset,    ui.offset);
+	a.panAtt      = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>   (params, ids.pan,       ui.pan);
+	a.fredAtt     = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>   (params, ids.fred,      ui.fred);
+	a.posAtt      = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>   (params, ids.pos,       ui.pos);
+	a.resoAtt     = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>   (params, ids.reso,      ui.reso);
+	a.variationAtt= std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>   (params, ids.variation, ui.variation);
+	a.invAtt      = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>   (params, ids.inv,       ui.inv);
+	a.normAtt     = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>   (params, ids.norm,      ui.norm);
+	a.envAtt      = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>   (params, ids.env,       ui.env);
+	a.rvsAtt      = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>   (params, ids.rvs,       ui.rvs);
+	a.expAtt      = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>   (params, ids.exp,       ui.exp);
+	a.chaosAtt      = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (params, ids.chaos,       ui.chaos);
+	a.chaosFilterAtt= std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (params, ids.chaosFilter, ui.chaosFilter);
+	a.modeInAtt   = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (params, ids.modeIn,    ui.modeIn);
+	a.modeOutAtt  = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (params, ids.modeOut,   ui.modeOut);
+	a.sumBusAtt   = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (params, ids.sumBus,    ui.sumBus);
+	a.filterPosAtt= std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (params, ids.filterPos, ui.filterPos);
+	a.mixAtt      = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>   (params, ids.mix,       ui.mix);
 
-	// UI-only skew: changes slider feel without altering VST3 parameter normalization
 	ui.hp.setSkewFactor (0.35);
 	ui.lp.setSkewFactor (0.35);
 	ui.in.setSkewFactor (CABTRAudioProcessor::kGainSkew);
 	ui.out.setSkewFactor (CABTRAudioProcessor::kGainSkew);
 }
 
-//==============================================================================
+// ============================================================================
 //  Constructor
-//==============================================================================
+// ============================================================================
 CABTRAudioProcessorEditor::CABTRAudioProcessorEditor (CABTRAudioProcessor& p)
 	: AudioProcessorEditor (&p), audioProcessor (p)
 {
+	setOpaque (true);
+	setBufferedToImage (true);
 	setLookAndFeel (&lnf);
 
-	// Initialize current folders to Documents
-	currentFolderA = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory);
-	currentFolderB = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory);
-	currentFolderC = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory);
-
-	// Setup IR Loader A/B/C components (unified)
 	for (int i = 0; i < 3; ++i)
 		setupLoaderUI (i, getLoaderRefs (i), kLoaderParams[i].chaosAmt, kLoaderParams[i].chaosSpd);
 
-	// Setup global controls
 	addAndMakeVisible (routeCombo);
 	routeCombo.addItem ("A>B>C", 1);
 	routeCombo.addItem ("A|B|C", 2);
@@ -1812,23 +848,12 @@ CABTRAudioProcessorEditor::CABTRAudioProcessorEditor (CABTRAudioProcessor& p)
 	routeCombo.setLookAndFeel (&lnf);
 	routeCombo.addListener (this);
 
-	addAndMakeVisible (alignButton);
-	alignButton.setButtonText ("ALIGN");
-	alignButton.setRightClickTextOnly (true);
-	alignButton.addListener (this);
-	alignButton.onRightClick = [this]()
-	{
-		audioProcessor.setDryAlignModeEnabled (! audioProcessor.isDryAlignModeEnabled());
-		updateAlignModeUi();
-	};
-
 	addAndMakeVisible (matchCombo);
-	matchCombo.addItem ("None", 1);
-	matchCombo.addItem ("White", 2);
-	matchCombo.addItem ("Pink (-3dB)", 3);
-	matchCombo.addItem ("Brown (-6dB)", 4);
-	matchCombo.addItem ("Bright (+3dB)", 5);
-	matchCombo.addItem ("Bright+ (+6dB)", 6);
+	matchCombo.addItem ("x1", 1);
+	matchCombo.addItem ("x2", 2);
+	matchCombo.addItem ("x4", 3);
+	matchCombo.addItem ("x8", 4);
+	matchCombo.addItem ("x16", 5);
 	matchCombo.setJustificationType (juce::Justification::centred);
 	matchCombo.setLookAndFeel (&lnf);
 
@@ -1842,41 +867,35 @@ CABTRAudioProcessorEditor::CABTRAudioProcessorEditor (CABTRAudioProcessor& p)
 	trimCombo.setJustificationType (juce::Justification::centred);
 	trimCombo.setLookAndFeel (&lnf);
 
-	// Global MIX bar slider (footer)
 	addAndMakeVisible (globalMixSlider);
 	globalMixSlider.setOwner (this);
-	globalMixSlider.setType (BarSlider::Type::GlobalMix);
+	globalMixSlider.setType (BarSliderType::GlobalMix);
 	setupBar (globalMixSlider);
 	globalMixSlider.addListener (this);
 
-	// Dual mix bar for SEND mode (footer)
 	addAndMakeVisible (dualMixBar_);
 	dualMixBar_.setOwner (this);
 	dualMixBar_.setVisible (false);
 
-	// Mix mode combo (footer row 2)
 	addAndMakeVisible (mixModeCombo);
 	mixModeCombo.addItem ("INSERT", 1);
 	mixModeCombo.addItem ("SEND",   2);
 	mixModeCombo.setJustificationType (juce::Justification::centred);
 	mixModeCombo.setLookAndFeel (&lnf);
 
-	// Global OUTPUT bar slider (footer)
 	addAndMakeVisible (globalOutputSlider);
 	globalOutputSlider.setOwner (this);
-	globalOutputSlider.setType (BarSlider::Type::GlobalOutput);
+	globalOutputSlider.setType (BarSliderType::GlobalOutput);
 	setupBar (globalOutputSlider);
 	globalOutputSlider.setSkewFactor (CABTRAudioProcessor::kGainSkew);
 	globalOutputSlider.addListener (this);
 
-	// Limiter threshold bar slider (footer)
 	addAndMakeVisible (limThresholdSlider);
 	limThresholdSlider.setOwner (this);
-	limThresholdSlider.setType (BarSlider::Type::LimThreshold);
+	limThresholdSlider.setType (BarSliderType::LimThreshold);
 	setupBar (limThresholdSlider);
 	limThresholdSlider.addListener (this);
 
-	// Limiter mode combo (footer)
 	addAndMakeVisible (limModeCombo);
 	limModeCombo.addItem ("NONE",   1);
 	limModeCombo.addItem ("WET",    2);
@@ -1898,18 +917,23 @@ CABTRAudioProcessorEditor::CABTRAudioProcessorEditor (CABTRAudioProcessor& p)
 	invStrCombo.setJustificationType (juce::Justification::centred);
 	invStrCombo.setLookAndFeel (&lnf);
 
-	// Create parameter attachments
+	addAndMakeVisible (alignButton);
+	alignButton.setButtonText ("ALIGN");
+	alignButton.setRightClickTextOnly (true);
+	alignButton.onRightClick = [this]()
+	{
+		audioProcessor.setDryAlignModeEnabled (! audioProcessor.isDryAlignModeEnabled());
+		updateAlignModeUi();
+	};
+	alignButton.addListener (this);
+
 	auto& params = audioProcessor.getValueTreeState();
 
-	// Create per-loader parameter attachments
 	for (int i = 0; i < 3; ++i)
 		createLoaderAttachments (params, i, getLoaderRefs (i), getAttachRefs (i));
 
-	// Global parameter attachments
 	routeAttach = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (
 		params, CABTRAudioProcessor::kParamRoute, routeCombo);
-	alignAttach = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (
-		params, CABTRAudioProcessor::kParamAlign, alignButton);
 	matchAttach = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (
 		params, CABTRAudioProcessor::kParamMatch, matchCombo);
 	trimAttach = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (
@@ -1928,49 +952,103 @@ CABTRAudioProcessorEditor::CABTRAudioProcessorEditor (CABTRAudioProcessor& p)
 		params, CABTRAudioProcessor::kParamInvPol, invPolCombo);
 	invStrAttach = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (
 		params, CABTRAudioProcessor::kParamInvStr, invStrCombo);
+	alignAttach = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (
+		params, CABTRAudioProcessor::kParamAlign, alignButton);
 	updateAlignModeUi();
 
-	// Initialize per-loader collapse state from processor
 	ioExpandedA_ = audioProcessor.getUiIoExpanded (0);
 	ioExpandedB_ = audioProcessor.getUiIoExpanded (1);
 	ioExpandedC_ = audioProcessor.getUiIoExpanded (2);
+	singleLoaderIoExpanded_ = ioExpandedA_;
 
-	// Setup tooltip window
+	layoutSpec_.ioExpandedA = ioExpandedA_;
+	layoutSpec_.ioExpandedB = ioExpandedB_;
+	layoutSpec_.ioExpandedC = ioExpandedC_;
+	layoutSpec_.singleLoaderIoExpanded = singleLoaderIoExpanded_;
+
 	tooltipWindow = std::make_unique<juce::TooltipWindow> (this, 250);
 	tooltipWindow->setLookAndFeel (&lnf);
 	tooltipWindow->setAlwaysOnTop (true);
 	tooltipWindow->setInterceptsMouseClicks (false, false);
 
-	// Setup prompt overlay
 	addChildComponent (promptOverlay);
 	promptOverlay.setInterceptsMouseClicks (true, true);
 
-	// Setup parameter listeners for UI state
 	for (auto* paramId : kUiMirrorParamIds)
 		params.addParameterListener (paramId, this);
 
-	// Restore persisted UI state from processor (palette, CRT, colors)
-	useCustomPalette = audioProcessor.getUiUseCustomPalette();
+	paletteState.useCustom = audioProcessor.getUiUseCustomPalette();
+	ioFxEnabled      = audioProcessor.getUiIoFxEnabled();
 	crtEnabled       = audioProcessor.getUiFxTailEnabled();
 	applyCrtState (crtEnabled);
-	for (int i = 0; i < 2; ++i)
-		customPalette[(size_t) i] = audioProcessor.getUiCustomPaletteColour (i);
+	for (int i = 0; i < TR::LoaderPaletteState::colourCount; ++i)
+		paletteState.customColours[(size_t) i] = audioProcessor.getUiCustomPaletteColour (i);
 
-	// Initialize palette
-	applyActivePalette();
+	refreshActivePalette();
 
-	// The processor restores IR paths before the editor exists when hosts copy
-	// or reload plugin instances; mirror that state into the browser folders.
-	updateFileDisplayLabels (audioProcessor.stateA.currentFilePath,
-	                         audioProcessor.stateB.currentFilePath,
-	                         audioProcessor.stateC.currentFilePath);
+	auto barFormatFn = [this](int type, double v) -> juce::String
+	{
+		switch (type)
+		{
+			case BarSliderType::HpFreq:
+			case BarSliderType::LpFreq:
+				return juce::String (v, 1) + " Hz";
+			case BarSliderType::Input:
+			case BarSliderType::Output:
+			case BarSliderType::GlobalOutput:
+			case BarSliderType::LimThreshold:
+				return formatGainFaderDb ((float) v);
+			case BarSliderType::Tilt:
+				return juce::String (v, 1) + " dB";
+			case BarSliderType::Start:
+			case BarSliderType::End:
+			case BarSliderType::Offset:
+				return formatTimeValue (v);
+			case BarSliderType::Size:
+			case BarSliderType::Reso:
+				return juce::String (juce::roundToInt (v * 100.0)) + "%";
+			case BarSliderType::Pan:
+			{
+				double percent = v * 100.0;
+				if (std::abs (percent - 50.0) < 1.0) return "C";
+				if (percent < 50.0) return "L" + juce::String (50.0 - percent, 0);
+				return "R" + juce::String (percent - 50.0, 0);
+			}
+			case BarSliderType::Fred: case BarSliderType::Pos:
+			case BarSliderType::Mix:  case BarSliderType::GlobalMix:
+			case BarSliderType::Variation:
+				return juce::String (juce::roundToInt (v * 100.0)) + "%";
+			default: break;
+		}
+		return juce::String (v, 2);
+	};
 
-	// Initial refresh of cached text
+	for (auto* s : { &hpFreqSliderA, &lpFreqSliderA, &inSliderA, &outSliderA, &tiltSliderA,
+	                 &startSliderA, &endSliderA, &sizeSliderA, &offsetSliderA, &panSliderA, &fredSliderA, &posSliderA, &resoSliderA, &variationSliderA,
+	                 &mixSliderA,
+	                 &hpFreqSliderB, &lpFreqSliderB, &inSliderB, &outSliderB, &tiltSliderB,
+	                 &startSliderB, &endSliderB, &sizeSliderB, &offsetSliderB, &panSliderB, &fredSliderB, &posSliderB, &resoSliderB, &variationSliderB,
+	                 &mixSliderB,
+	                 &hpFreqSliderC, &lpFreqSliderC, &inSliderC, &outSliderC, &tiltSliderC,
+	                 &startSliderC, &endSliderC, &sizeSliderC, &offsetSliderC, &panSliderC, &fredSliderC, &posSliderC, &resoSliderC, &variationSliderC,
+	                 &mixSliderC,
+	                 &globalMixSlider, &globalOutputSlider, &limThresholdSlider })
+		s->setFormatFn (barFormatFn);
+
+	auto irExtCheck = [](const juce::String& p) { return p.endsWithIgnoreCase (".wav") || p.endsWithIgnoreCase (".aif") || p.endsWithIgnoreCase (".aiff") || p.endsWithIgnoreCase (".flac") || p.endsWithIgnoreCase (".mp3") || p.endsWithIgnoreCase (".ogg") || p.endsWithIgnoreCase (".ir"); };
+	auto irLoad = [this](int idx, const juce::String& path) { loadIRFile (path, idx); };
+	auto irGetFolder = [this](int idx) -> juce::File& {
+		return idx == 1 ? currentFolderB : (idx == 2 ? currentFolderC : currentFolderA);
+	};
+	auto irDblClick = [this](int idx) { openFileExplorer (idx); };
+	for (auto* btn : { &browseButtonA, &browseButtonB, &browseButtonC })
+		{ btn->setExtCheckFn (irExtCheck); btn->setLoadFn (irLoad); btn->setGetFolderFn (irGetFolder); }
+	for (auto* lbl : { &fileDisplayA, &fileDisplayB, &fileDisplayC })
+		{ lbl->setExtCheckFn (irExtCheck); lbl->setLoadFn (irLoad); lbl->setGetFolderFn (irGetFolder); lbl->setDblClickFn (irDblClick); }
+
 	refreshLegendTextCache();
 	legendDirty = false;
 
-	// Restore persisted window size. SAT/CAB compact layout uses one fixed
-	// column height and up to three loader-width columns.
 	const int restoredW = juce::jlimit (getCompactTargetWidthForLoaderCount (kCompactMinVisibleLoaders),
 	                                    getCompactTargetWidthForLoaderCount (kCompactMaxVisibleLoaders),
 	                                    audioProcessor.getUiEditorWidth());
@@ -1979,6 +1057,13 @@ CABTRAudioProcessorEditor::CABTRAudioProcessorEditor (CABTRAudioProcessor& p)
 	firstVisibleLoaderIndex_ = juce::jlimit (0,
 	                                         kCompactMaxVisibleLoaders - visibleLoaderCount_,
 	                                         audioProcessor.getUiFirstVisibleLoaderIndex());
+	if (visibleLoaderCount_ == 1)
+	{
+		const bool selectedExpanded = firstVisibleLoaderIndex_ == 0 ? ioExpandedA_
+		                           : firstVisibleLoaderIndex_ == 1 ? ioExpandedB_
+		                           :                                  ioExpandedC_;
+		syncSingleLoaderIoExpandedState (selectedExpanded);
+	}
 	setSize (restoredW, restoredH);
 	setResizable (true, true);
 	setResizeLimits (getCompactTargetWidthForLoaderCount (kCompactMinVisibleLoaders),
@@ -1986,23 +1071,27 @@ CABTRAudioProcessorEditor::CABTRAudioProcessorEditor (CABTRAudioProcessor& p)
 	                 getCompactTargetWidthForLoaderCount (kCompactMaxVisibleLoaders),
 	                 kCompactFixedHeightPx);
 
-	// Initialize loader enabled/disabled visual state
+	updateFileDisplayLabels (currentFileA, currentFileB, currentFileC);
 	updateLoaderEnabledState (0);
 	updateLoaderEnabledState (1);
 	updateLoaderEnabledState (2);
 }
 
+// ============================================================================
+//  Destructor
+// ============================================================================
 CABTRAudioProcessorEditor::~CABTRAudioProcessorEditor()
 {
 	TR::dismissEditorOwnedModalPrompts (lnf);
 	setPromptOverlayActive (false);
 	stopTimer();
 
-	// Persist UI state to processor before teardown
-	audioProcessor.setUiUseCustomPalette (useCustomPalette);
+	audioProcessor.setUiUseCustomPalette (paletteState.useCustom);
 	audioProcessor.setUiFxTailEnabled (crtEnabled);
+	audioProcessor.setUiIoFxEnabled (ioFxEnabled);
 
 	setComponentEffect (nullptr);
+	setLookAndFeel (nullptr);
 
 	if (tooltipWindow != nullptr)
 		tooltipWindow->setLookAndFeel (nullptr);
@@ -2011,6 +1100,12 @@ CABTRAudioProcessorEditor::~CABTRAudioProcessorEditor()
 	invStrCombo.setLookAndFeel (nullptr);
 	limModeCombo.setLookAndFeel (nullptr);
 	mixModeCombo.setLookAndFeel (nullptr);
+	loaderTypeComboA.setLookAndFeel (nullptr);
+	loaderTypeComboB.setLookAndFeel (nullptr);
+	loaderTypeComboC.setLookAndFeel (nullptr);
+	browseButtonA.setLookAndFeel (nullptr);
+	browseButtonB.setLookAndFeel (nullptr);
+	browseButtonC.setLookAndFeel (nullptr);
 
 	setLookAndFeel (nullptr);
 
@@ -2019,9 +1114,9 @@ CABTRAudioProcessorEditor::~CABTRAudioProcessorEditor()
 		params.removeParameterListener (paramId, this);
 }
 
-//==============================================================================
-//  Paint
-//==============================================================================
+// ============================================================================
+//  paint
+// ============================================================================
 void CABTRAudioProcessorEditor::paint (juce::Graphics& g)
 {
 	using namespace TR;
@@ -2035,101 +1130,41 @@ void CABTRAudioProcessorEditor::paint (juce::Graphics& g)
 		legendDirty = false;
 	}
 
-	// Helper lambda for drawing legend text with fallback
-	auto tryDrawLegend = [&] (const juce::Rectangle<int>& area,
-	                          const juce::String& fullText,
-	                          const juce::String& shortText,
-	                          const juce::String& intText) -> bool {
-		constexpr float baseFontPx = 32.0f;
-		constexpr float minFontPx = 14.0f;
-
-		if (area.isEmpty())
-			return false;
-
-		g.setFont (kBoldFont40());
-		const float shrinkFloor = baseFontPx * 0.75f;
-
-		if (drawIfFitsWithOptionalShrink (g, area, fullText, baseFontPx, shrinkFloor))
-			return true;
-
-		if (drawIfFitsWithOptionalShrink (g, area, shortText, baseFontPx, minFontPx))
-			return true;
-
-		drawValueNoEllipsis (g, area, intText, juce::String(), intText, baseFontPx, minFontPx);
-		return true;
-	};
-
-	// Title & version
 	{
-		const int titleX = cachedHeaderTitleX_;
-		constexpr int titleY = 12;
-		constexpr int titleH = 32;
-		g.setFont (juce::Font (juce::FontOptions (28.0f).withStyle ("Bold")));
-		g.drawText ("CAB-TR", titleX, titleY, 200, titleH, juce::Justification::left);
-
-		// Draw version near the gear icon (scaled like other TR plugins)
-		const auto iconArea = getInfoIconArea();
-		constexpr int kVersionGapPx = 8;
-		auto versionFont = juce::Font (juce::FontOptions (
-		    juce::jmax (10.0f, (float) titleH * UiMetrics::versionFontRatio)).withStyle ("Bold"));
-		g.setFont (versionFont);
-
-		const int versionH = juce::jlimit (10, iconArea.getHeight(),
-		    (int) std::round ((double) iconArea.getHeight() * UiMetrics::versionHeightRatio));
-		const int versionY = iconArea.getBottom() - versionH;
-		const int desiredVersionW = juce::jlimit (28, 64,
-		    (int) std::round ((double) iconArea.getWidth() * UiMetrics::versionDesiredWidthRatio));
-		const int versionRight = iconArea.getX() - kVersionGapPx;
-		const int versionLeftLimit = titleX;
-		const int versionX = juce::jmax (versionLeftLimit, versionRight - desiredVersionW);
-		const int versionW = juce::jmax (0, versionRight - versionX);
-
-		if (versionW > 0)
-			g.drawText (juce::String ("v") + InfoContent::version, versionX, versionY, versionW, versionH,
-			            juce::Justification::bottomRight, false);
+		TR::drawLoaderHeaderAndVersion (g, activeScheme, "CAB-TR", InfoContent::version,
+		                                cachedHeaderTitleX_, getInfoIconArea());
 
 		if (footerExpanded_ && ! cachedFooterTitleArea_.isEmpty())
-		{
-			g.setColour (activeScheme.text);
-			g.setFont (juce::Font (juce::FontOptions (28.0f).withStyle ("Bold")));
-			g.drawText ("GLOBAL", cachedFooterTitleArea_, juce::Justification::centred);
-		}
+			TR::drawLoaderFooterTitle (g, activeScheme, cachedFooterTitleArea_);
 
 		auto drawFooterComboLabel = [&] (juce::ComboBox& combo, const juce::String& text)
 		{
-			if (! combo.isVisible()) return;
-
-			g.setColour (activeScheme.text);
-			g.setFont (lnf.getComboBoxFont (combo));
-			const auto labelArea = combo.getBounds().withHeight (22).translated (0, -24);
-			g.drawText (text, labelArea, juce::Justification::centred);
+			TR::drawLoaderComboTopLabel (g, activeScheme, combo, text, lnf.getComboBoxFont (combo));
 		};
 
 		drawFooterComboLabel (routeCombo, "ROUTE");
-		drawFooterComboLabel (matchCombo, "MATCH");
+		drawFooterComboLabel (matchCombo, "MTCH");
 		drawFooterComboLabel (mixModeCombo, "MIX");
 
-		// Global MIX label + value (right of bar)
 		if (globalMixSlider.isVisible())
 		{
 			const auto mixBounds = globalMixSlider.getBounds();
 			if (! footerExpanded_)
 			{
 				const auto mixArea = mixBounds.withHeight (16).translated (0, -18);
-				g.drawText ("MIX", mixArea, juce::Justification::centred);
+				TR::drawLoaderSmallTopLabel (g, activeScheme, mixArea, "MIX");
 			}
-
 			const int gMixPct = juce::roundToInt (globalMixSlider.getValue() * 100.0);
 			if (footerExpanded_)
 			{
 				const auto valArea = makeExpandedFooterValueArea (cachedFooterPanelArea_.getRight(), mixBounds);
 				const auto txt = juce::String (gMixPct) + "%";
-				tryDrawLegend (valArea, txt + " MIX", txt + " MIX", txt);
+				TR::drawLoaderValueLegend (g, activeScheme, valArea, txt + " MIX", txt + " MIX", txt);
 			}
 			else
 			{
 				const auto valArea = makeFooterValueArea (mixBounds, kFooterMixValueWidthPx);
-				g.drawText (juce::String (gMixPct) + "%", valArea, juce::Justification::centredLeft);
+				TR::drawLoaderCompactValue (g, activeScheme, valArea, juce::String (gMixPct) + "%");
 			}
 		}
 		else if (dualMixBar_.isVisible())
@@ -2138,66 +1173,61 @@ void CABTRAudioProcessorEditor::paint (juce::Graphics& g)
 			if (! footerExpanded_)
 			{
 				const auto mixArea = mixBounds.withHeight (16).translated (0, -18);
-				g.drawText ("MIX", mixArea, juce::Justification::centred);
+				TR::drawLoaderSmallTopLabel (g, activeScheme, mixArea, "MIX");
 			}
-
 			if (footerExpanded_)
 			{
 				const auto valArea = makeExpandedFooterValueArea (cachedFooterPanelArea_.getRight(), mixBounds);
-				tryDrawLegend (valArea, cachedMixTextFull + " MIX", cachedMixTextShort + " MIX", cachedMixIntOnly);
+				TR::drawLoaderValueLegend (g, activeScheme, valArea, cachedMixTextFull + " MIX", cachedMixTextShort + " MIX", cachedMixIntOnly);
 			}
 			else
 			{
 				const auto valArea = makeFooterValueArea (mixBounds, kFooterMixValueWidthPx);
-				g.drawText (cachedMixIntOnly, valArea, juce::Justification::centredLeft);
+				TR::drawLoaderCompactValue (g, activeScheme, valArea, cachedMixIntOnly);
 			}
 		}
 
-		// Global OUTPUT label + value (right of bar)
 		if (globalOutputSlider.isVisible())
 		{
 			const auto outBounds = globalOutputSlider.getBounds();
 			if (! footerExpanded_)
 			{
 				const auto outArea = outBounds.withHeight (16).translated (0, -18);
-				g.drawText ("OUTPUT", outArea, juce::Justification::centred);
+				TR::drawLoaderSmallTopLabel (g, activeScheme, outArea, "OUTPUT");
 			}
-
 			const float gOutDb = (float) globalOutputSlider.getValue();
 			juce::String outTxt = formatGainFaderDb (gOutDb);
 			if (footerExpanded_)
 			{
 				const auto valArea = makeExpandedFooterValueArea (cachedFooterPanelArea_.getRight(), outBounds);
-				tryDrawLegend (valArea, outTxt + " OUT", outTxt + " OUT", outTxt);
+				TR::drawLoaderValueLegend (g, activeScheme, valArea, outTxt + " OUT", outTxt + " OUT", outTxt);
 			}
 			else
 			{
 				const auto valArea = makeFooterValueArea (outBounds, kFooterDbValueWidthPx);
-				g.drawText (outTxt, valArea, juce::Justification::centredLeft);
+				TR::drawLoaderCompactValue (g, activeScheme, valArea, outTxt);
 			}
 		}
 
-		// LIM label + value (right of bar)
 		if (limThresholdSlider.isVisible())
 		{
 			const auto limBounds = limThresholdSlider.getBounds();
 			if (! footerExpanded_)
 			{
 				const auto limArea = limBounds.withHeight (16).translated (0, -18);
-				g.drawText ("LIM", limArea, juce::Justification::centred);
+				TR::drawLoaderSmallTopLabel (g, activeScheme, limArea, "LIM");
 			}
-
 			const float limDb = (float) limThresholdSlider.getValue();
-			juce::String limTxt = juce::String (limDb, 1) + " dB";
+			juce::String limTxt = formatGainFaderDb (limDb);
 			if (footerExpanded_)
 			{
 				const auto valArea = makeExpandedFooterValueArea (cachedFooterPanelArea_.getRight(), limBounds);
-				tryDrawLegend (valArea, limTxt + " LIM", limTxt + " LIM", limTxt);
+				TR::drawLoaderValueLegend (g, activeScheme, valArea, limTxt + " LIM", limTxt + " LIM", limTxt);
 			}
 			else
 			{
 				const auto valArea = makeFooterValueArea (limBounds, kFooterDbValueWidthPx);
-				g.drawText (limTxt, valArea, juce::Justification::centredLeft);
+				TR::drawLoaderCompactValue (g, activeScheme, valArea, limTxt);
 			}
 		}
 
@@ -2206,99 +1236,69 @@ void CABTRAudioProcessorEditor::paint (juce::Graphics& g)
 		drawFooterComboLabel (invStrCombo, "INV STR");
 	}
 
-	// Per-loader MODE IN / MODE OUT labels (only when that loader is expanded)
 	{
 		auto drawModeLabels = [&] (juce::ComboBox& modeIn, juce::ComboBox& modeOut, juce::ComboBox& sumBus, juce::ComboBox& filterPos, int loaderIndex)
 		{
 			if (! modeIn.isVisible()) return;
 			const auto refs = getLoaderRefs (loaderIndex);
-			const float alpha = (refs.enableBtn.getToggleState() && loaderHasLoadedIR (loaderIndex)) ? 1.0f : 0.35f;
-			g.setColour (activeScheme.text.withAlpha (alpha));
-			const auto font = juce::Font (juce::FontOptions (17.0f).withStyle ("Bold"));
-			g.setFont (font);
-			const auto miArea = modeIn.getBounds().withHeight (20).translated (0, -21);
-			const auto moArea = modeOut.getBounds().withHeight (20).translated (0, -21);
-			const auto sbArea = sumBus.getBounds().withHeight (20).translated (0, -21);
-			const auto fpArea = filterPos.getBounds().withHeight (20).translated (0, -21);
-			const float comboW = (float) modeIn.getWidth();
-			juce::GlyphArrangement ga;
-			ga.addLineOfText (font, "MODE OUT", 0.0f, 0.0f);
-			const bool useShort = ga.getBoundingBox (0, -1, false).getWidth() > comboW;
-			g.drawText (useShort ? "IN"  : "MODE IN",  miArea, juce::Justification::centred);
-			g.drawText (useShort ? "OUT" : "MODE OUT", moArea, juce::Justification::centred);
-			g.drawText (useShort ? "SUM" : "SUM BUS",  sbArea, juce::Justification::centred);
-			g.drawText (useShort ? "F/T" : "F / T",    fpArea, juce::Justification::centred);
+			const float alpha = refs.enableBtn.getToggleState() ? 1.0f : 0.35f;
+			TR::drawLoaderModeRoutingLabels (g, activeScheme, modeIn, modeOut, sumBus, filterPos, alpha);
 		};
 		if (ioExpandedA_) drawModeLabels (modeInComboA, modeOutComboA, sumBusComboA, filterPosComboA, 0);
 		if (ioExpandedB_) drawModeLabels (modeInComboB, modeOutComboB, sumBusComboB, filterPosComboB, 1);
 		if (ioExpandedC_) drawModeLabels (modeInComboC, modeOutComboC, sumBusComboC, filterPosComboC, 2);
 	}
 
-	// Draw gear icon (in paint, like other TR plugins)
 	{
 		if (cachedInfoGearPath.isEmpty())
 			updateInfoIconCache();
 
-		g.setColour (activeScheme.text);
-		g.fillPath (cachedInfoGearPath);
-		g.strokePath (cachedInfoGearPath, juce::PathStrokeType (1.0f));
-
-		g.setColour (activeScheme.bg);
-		g.fillEllipse (cachedInfoGearHole);
+		TR::drawLoaderInfoGear (g, activeScheme, cachedInfoGearPath, cachedInfoGearHole);
 	}
 
-	// Draw export icon (download arrow next to title)
 	{
-		if (cachedExportIconPath.isEmpty())
-			updateExportIconCache();
-
-		g.setColour (activeScheme.text);
-		g.fillPath (cachedExportIconPath);
-	}
-
-	// Draw value legends for all bar sliders
-	{
-		g.setFont (kBoldFont40());
-
 		for (int loader = 0; loader < 3; ++loader)
 		{
 			auto refs = getLoaderRefs (loader);
-			const bool enabled = refs.enableBtn.getToggleState() && loaderHasLoadedIR (loader);
-			g.setColour (enabled ? activeScheme.text : activeScheme.text.withAlpha (0.35f));
+			const bool enabled = refs.enableBtn.getToggleState();
 			const int colR = columnRight_[loader];
 
 			juce::Slider* loaderSliders[kNumCachedParams] = {
 				&refs.hp, &refs.lp, &refs.in, &refs.out, &refs.tilt,
-				&refs.start, &refs.end, &refs.size, &refs.pan,
-				&refs.fred, &refs.pos, &refs.reso, &refs.variation, &refs.delay, &refs.mix
+				&refs.start, &refs.end, &refs.size, &refs.offset, &refs.pan, &refs.fred, &refs.pos, &refs.reso, &refs.variation,
+				&refs.mix
 			};
 
 			for (int i = 0; i < kNumCachedParams; ++i)
 			{
 				if (loaderSliders[i]->isVisible())
 				{
+					const bool sliderEnabled = enabled && loaderSliders[i]->isEnabled();
 					const auto valueArea = getValueAreaFor (loaderSliders[i]->getBounds(), colR);
 					cachedValueAreas_[(size_t) (loader * kNumCachedParams + i)] = valueArea;
-					tryDrawLegend (valueArea, cachedTexts[loader][i].full,
-					               cachedTexts[loader][i].short_, cachedTexts[loader][i].intOnly);
+					TR::drawLoaderValueLegend (g, activeScheme, valueArea,
+					                           cachedTexts[loader][i].full,
+					                           cachedTexts[loader][i].short_,
+					                           cachedTexts[loader][i].intOnly,
+					                           sliderEnabled ? 1.0f : 0.35f);
 				}
 			}
 
 			if (refs.filterBar.isVisible())
 			{
 				const auto filterValueArea = getValueAreaFor (refs.filterBar.getBounds(), colR);
-				g.setFont (juce::Font (juce::FontOptions (32.0f).withStyle ("Bold")));
-				g.drawText ("FILTER", filterValueArea, juce::Justification::centredLeft);
+				TR::drawLoaderFilterLegend (g, activeScheme, filterValueArea, enabled ? 1.0f : 0.35f);
 			}
 		}
 	}
 }
 
+// ============================================================================
+//  paintOverChildren
+// ============================================================================
 void CABTRAudioProcessorEditor::paintOverChildren (juce::Graphics& g)
 {
-	// Skip toggle bar when prompt overlay is active (it would paint over the prompt)
-	if (promptOverlayActive)
-		return;
+	if (promptOverlayActive) return;
 
 	const bool tooltipVisible = tooltipWindow != nullptr && tooltipWindow->isVisible();
 	if (tooltipVisible)
@@ -2307,99 +1307,29 @@ void CABTRAudioProcessorEditor::paintOverChildren (juce::Graphics& g)
 		g.excludeClipRegion (tooltipWindow->getBounds().expanded (2));
 	}
 
-	// Per-loader toggle bars (triangle + rounded horizontal bar)
-	auto drawToggleBar = [&] (const juce::Rectangle<int>& area, bool expanded)
-	{
-		if (area.isEmpty()) return;
-		const float barRadius = (float) area.getHeight() * 0.3f;
-		g.setColour (activeScheme.fg.withAlpha (0.25f));
-		g.fillRoundedRectangle (area.toFloat(), barRadius);
-
-		const float triH = (float) area.getHeight() * 0.8f;
-		const float triW = triH * 1.125f;
-		const float cx = (float) area.getCentreX();
-		const float cy = (float) area.getCentreY();
-
-		juce::Path tri;
-		if (expanded)
-		{
-			tri.addTriangle (cx - triW * 0.5f, cy + triH * 0.35f,
-			                 cx + triW * 0.5f, cy + triH * 0.35f,
-			                 cx,               cy - triH * 0.35f);
-		}
-		else
-		{
-			tri.addTriangle (cx - triW * 0.5f, cy - triH * 0.35f,
-			                 cx + triW * 0.5f, cy - triH * 0.35f,
-			                 cx,               cy + triH * 0.35f);
-		}
-		g.setColour (activeScheme.text);
-		g.fillPath (tri);
-	};
-
-	drawToggleBar (cachedToggleBarAreaA_, ioExpandedA_);
-	drawToggleBar (cachedToggleBarAreaB_, ioExpandedB_);
-	drawToggleBar (cachedToggleBarAreaC_, ioExpandedC_);
-
-	auto makeLoaderTabLabel = [] (int startIndex, int visibleCount)
-	{
-		static constexpr const char* singleLabels[] = { "A", "B", "C" };
-		if (visibleCount <= 1)
-			return juce::String (singleLabels[juce::jlimit (0, 2, startIndex)]);
-
-		if (visibleCount == 2)
-			return startIndex <= 0 ? juce::String ("AB") : juce::String ("BC");
-
-		return juce::String();
-	};
+	TR::drawLoaderToggleBar (g, cachedToggleBarAreaA_, ioExpandedA_, activeScheme);
+	TR::drawLoaderToggleBar (g, cachedToggleBarAreaB_, ioExpandedB_, activeScheme);
+	TR::drawLoaderToggleBar (g, cachedToggleBarAreaC_, ioExpandedC_, activeScheme);
 
 	for (int i = 0; i < cachedLoaderTabCount_; ++i)
 	{
 		const auto area = cachedLoaderTabAreas_[i];
-		if (area.isEmpty())
-			continue;
-
+		if (area.isEmpty()) continue;
 		const bool selected = cachedLoaderTabStartIndices_[i] == firstVisibleLoaderIndex_;
-		const auto tabBounds = area.toFloat();
-		const float radius = 8.0f;
-
-		g.setColour (selected ? activeScheme.text : activeScheme.bg);
-		g.fillRoundedRectangle (tabBounds, radius);
-		g.setColour (activeScheme.text);
-		g.drawRoundedRectangle (tabBounds.reduced (1.0f), radius, 2.0f);
-
-		g.setColour (selected ? activeScheme.bg : activeScheme.text);
-		g.setFont (juce::Font (juce::FontOptions (16.0f).withStyle ("Bold")));
-		g.drawFittedText (makeLoaderTabLabel (cachedLoaderTabStartIndices_[i], visibleLoaderCount_),
-		                  area.reduced (3, 0),
-		                  juce::Justification::centred,
-		                  1);
+		TR::paintLoaderTab (g, area, selected, activeScheme,
+			TR::makeLoaderTabLabel (cachedLoaderTabStartIndices_[i], visibleLoaderCount_));
 	}
 
 	if (! cachedFooterRailArea_.isEmpty())
-	{
-		const auto tabBounds = cachedFooterRailArea_.toFloat();
-		const float radius = (float) cachedFooterRailArea_.getHeight() * 0.28f;
-		g.setColour (footerExpanded_ ? activeScheme.text : activeScheme.bg);
-		g.fillRoundedRectangle (tabBounds, radius);
-		g.setColour (activeScheme.text);
-		g.drawRoundedRectangle (tabBounds.reduced (1.0f), radius, 2.0f);
-
-		g.setColour (footerExpanded_ ? activeScheme.bg : activeScheme.text);
-		g.setFont (juce::Font (juce::FontOptions (17.0f).withStyle ("Bold")));
-		g.drawFittedText ("GLOBAL",
-		                  cachedFooterRailArea_.reduced (8, 0),
-		                  juce::Justification::centred,
-		                  1);
-	}
+		TR::paintLoaderFooterRailTab (g, cachedFooterRailArea_, footerExpanded_, activeScheme);
 
 	if (tooltipVisible)
 		g.restoreState();
 }
 
-//==============================================================================
-//  Resized & Layout
-//==============================================================================
+// ============================================================================
+//  resized
+// ============================================================================
 void CABTRAudioProcessorEditor::resized()
 {
 	if (! applyingCompactResize_)
@@ -2413,45 +1343,31 @@ void CABTRAudioProcessorEditor::resized()
 		}
 	}
 
-	// Persist window size to processor
 	audioProcessor.setUiEditorSize (getWidth(), getHeight());
 
-	auto bounds = getLocalBounds();
-	clearCompactRailAreas();
+	// Shared layout: tabs, footer rail, column areas → writes to layoutSpec_
+	TR::LoaderLayoutEngine::performLayout (layoutSpec_, getLocalBounds());
+	syncLayoutSpecToMembers();
+
+	// Clear plugin-owned caches
 	cachedToggleBarAreaA_ = {};
 	cachedToggleBarAreaB_ = {};
 	cachedToggleBarAreaC_ = {};
 	cachedValueAreas_.fill (juce::Rectangle<int>());
-	
-	// Header (title area + buttons)
-	auto header = bounds.removeFromTop (40);
-	cachedHeaderTitleX_ = getCompactLoaderContentSideInsetPx();
 
-	// Place ALIGN checkbox in header, next to the export icon
+	// Header: ALIGN button (plugin-specific)
 	{
-		const auto exportArea = getExportIconArea();
-		const int alignX = exportArea.getRight() + 8;
-		const int alignY = exportArea.getY();
-		const int alignW = 80;
-		const int alignH = exportArea.getHeight();
-		alignButton.setBounds (alignX, alignY, alignW, alignH);
+		TR::layoutHeaderAlignButtonShared (alignButton, cachedHeaderTitleX_, 110);
 	}
-
-	// Bottom rail toggles between loader view and the global footer view.
-	auto footerRailSlot = bounds.removeFromBottom (kCompactFooterRailSlotHeightPx);
-	const int footerTabW = juce::jmin (kCompactFooterRailWidthPx,
-	                                   juce::jmax (0, footerRailSlot.getWidth() - (kCompactFooterRailXInsetPx * 2)));
-	const int footerTabH = juce::jmin (kCompactFooterRailHeightPx, footerRailSlot.getHeight());
-	cachedFooterRailArea_ = juce::Rectangle<int> (footerRailSlot.getCentreX() - (footerTabW / 2),
-	                                              footerRailSlot.getCentreY() - (footerTabH / 2),
-	                                              footerTabW,
-	                                              footerTabH);
 
 	if (footerExpanded_)
 	{
 		for (int loader = 0; loader < 3; ++loader)
 			hideLoaderSection (loader);
-		layoutFooterControls (bounds);
+		auto footerArea = getLocalBounds();
+		footerArea.removeFromTop (40);
+		footerArea.removeFromBottom (TR::LoaderLayoutSpec::kFooterRailSlotHeightPx);
+		layoutFooterControls (footerArea);
 	}
 	else
 	{
@@ -2459,44 +1375,20 @@ void CABTRAudioProcessorEditor::resized()
 		for (int loader = 0; loader < 3; ++loader)
 			hideLoaderSection (loader);
 
-		visibleLoaderCount_ = getMaxVisibleLoaderCountForWidth (bounds.getWidth());
-		firstVisibleLoaderIndex_ = juce::jlimit (0,
-		                                         kCompactMaxVisibleLoaders - visibleLoaderCount_,
-		                                         firstVisibleLoaderIndex_);
-
-		auto loaderBounds = bounds;
-		if (visibleLoaderCount_ < kCompactMaxVisibleLoaders)
+		// Restore column edges from layoutSpec (cleared by hideLoaderSection)
+		for (int i = 0; i < 3; ++i)
 		{
-			cachedLoaderTabCount_ = kCompactMaxVisibleLoaders - visibleLoaderCount_ + 1;
-			const int totalTabsH = cachedLoaderTabCount_ * kCompactLoaderTabHeightPx
-			                     + (cachedLoaderTabCount_ - 1) * kCompactLoaderTabGapPx;
-			const int railTop = bounds.getY() + kCompactLoaderTabYInsetPx;
-			const int railH = juce::jmax (0, bounds.getHeight() - kCompactLoaderTabYInsetPx * 2);
-			const int firstY = railTop + juce::jmax (0, (railH - totalTabsH) / 2);
-			const int x = bounds.getRight() - kCompactLoaderTabWidthPx;
-
-			for (int i = 0; i < cachedLoaderTabCount_; ++i)
-			{
-				cachedLoaderTabStartIndices_[i] = i;
-				cachedLoaderTabAreas_[i] = { x,
-				                             firstY + i * (kCompactLoaderTabHeightPx + kCompactLoaderTabGapPx),
-				                             kCompactLoaderTabWidthPx,
-				                             kCompactLoaderTabHeightPx };
-			}
+			columnLeft_[i]  = layoutSpec_.columnLeft[i];
+			columnRight_[i] = layoutSpec_.columnRight[i];
 		}
 
-		const int fixedLoadersW = juce::jmin (loaderBounds.getWidth(),
-		                                      visibleLoaderCount_ * kCompactLoaderColumnWidthPx);
-		auto fixedLoaderBounds = loaderBounds.withWidth (fixedLoadersW);
+		// Layout each visible loader column
 		for (int viewSlot = 0; viewSlot < visibleLoaderCount_; ++viewSlot)
 		{
 			const int loader = firstVisibleLoaderIndex_ + viewSlot;
-			auto loaderArea = (viewSlot == visibleLoaderCount_ - 1) ? fixedLoaderBounds
-			                                                       : fixedLoaderBounds.removeFromLeft (kCompactLoaderColumnWidthPx);
-			columnLeft_[loader] = loaderArea.getX() + getCompactLoaderContentSideInsetPx();
-			columnRight_[loader] = loaderArea.getRight() - getCompactLoaderContentSideInsetPx()
-			                     - kCompactLoaderTabSafeInsetRightPx;
-			layoutIRSection (loaderArea, loader);
+			juce::Rectangle<int> area = layoutSpec_.columnAreas[loader];
+			if (! area.isEmpty())
+				layoutIRSection (area, loader);
 		}
 	}
 
@@ -2504,381 +1396,43 @@ void CABTRAudioProcessorEditor::resized()
 
 	legendDirty = true;
 	updateInfoIconCache();
-	updateExportIconCache();
+
+	// Sync plugin-only cached areas back to layoutSpec
+	layoutSpec_.cachedFooterPanelArea = cachedFooterPanelArea_;
+	layoutSpec_.cachedFooterTitleArea = cachedFooterTitleArea_;
 }
 
-void CABTRAudioProcessorEditor::layoutIRSection (juce::Rectangle<int> area, int loaderIndex)
+// ============================================================================
+//  moved / parentHierarchyChanged
+// ============================================================================
+void CABTRAudioProcessorEditor::moved()
 {
-	const int margin = 10;
-	const int buttonH = 30;
-	const int gap = 5;
-	const int toggleBarH = 20;
-	constexpr int toggleToFirstControlGapPx = 18; // Matches simple-plugin compact rhythm at 752 px.
-
-	auto pick = [&] (auto& a, auto& b, auto& c) -> auto& { return loaderIndex == 0 ? a : (loaderIndex == 1 ? b : c); };
-
-	const int railSafeInsetPx = juce::jmax (0, getCompactLoaderContentSideInsetPx() - margin);
-	area.reduce (railSafeInsetPx, 0);
-	area.reduce (margin, margin);
-	area.removeFromRight (kCompactLoaderTabSafeInsetRightPx);
-
-	// Enable checkbox at top
-	auto& enableBtn = pick (enableButtonA, enableButtonB, enableButtonC);
-	enableBtn.setBounds (area.removeFromTop (buttonH));
-	enableBtn.setVisible (true);
-	area.removeFromTop (gap);
-
-	// Toggle bar area - full column width (union computed in resized)
-	auto toggleBarArea = area.removeFromTop (toggleBarH);
-	if (loaderIndex == 0)
-		cachedToggleBarAreaA_ = toggleBarArea;
-	else if (loaderIndex == 1)
-		cachedToggleBarAreaB_ = toggleBarArea;
-	else
-		cachedToggleBarAreaC_ = toggleBarArea;
-	area.removeFromTop (toggleToFirstControlGapPx);
-
-	const int sliderW = static_cast<int> (area.getWidth() * 0.50f);
-
-	// Component references
-	auto& hp    = pick (hpFreqSliderA,  hpFreqSliderB,  hpFreqSliderC);
-	auto& lp    = pick (lpFreqSliderA,  lpFreqSliderB,  lpFreqSliderC);
-	auto& browseBtn = pick (browseButtonA, browseButtonB, browseButtonC);
-	auto& fileDisp = pick (fileDisplayA, fileDisplayB, fileDisplayC);
-	auto& in_   = pick (inSliderA,      inSliderB,      inSliderC);
-	auto& out   = pick (outSliderA,     outSliderB,     outSliderC);
-	auto& tilt  = pick (tiltSliderA,    tiltSliderB,    tiltSliderC);
-	auto& start = pick (startSliderA,   startSliderB,   startSliderC);
-	auto& end   = pick (endSliderA,     endSliderB,     endSliderC);
-	auto& size  = pick (sizeSliderA,    sizeSliderB,    sizeSliderC);
-	auto& delay = pick (delaySliderA,   delaySliderB,   delaySliderC);
-	auto& pan   = pick (panSliderA,     panSliderB,     panSliderC);
-	auto& fred  = pick (fredSliderA,    fredSliderB,    fredSliderC);
-	auto& pos   = pick (posSliderA,     posSliderB,     posSliderC);
-	auto& reso  = pick (resoSliderA,    resoSliderB,    resoSliderC);
-	auto& variation = pick (variationSliderA, variationSliderB, variationSliderC);
-	auto& mix   = pick (mixSliderA,     mixSliderB,     mixSliderC);
-	auto& inv   = pick (invButtonA,     invButtonB,     invButtonC);
-	auto& norm  = pick (normButtonA,    normButtonB,    normButtonC);
-	auto& rvs   = pick (rvsButtonA,     rvsButtonB,     rvsButtonC);
-	auto& exp   = pick (expButtonA,     expButtonB,     expButtonC);
-	auto& chaos = pick (chaosButtonA,   chaosButtonB,   chaosButtonC);
-	auto& chaosFilter = pick (chaosFilterButtonA, chaosFilterButtonB, chaosFilterButtonC);
-	auto& filterBar  = pick (filterBarA_,      filterBarB_,      filterBarC_);
-	auto& modeInCmb  = pick (modeInComboA,     modeInComboB,     modeInComboC);
-	auto& modeOutCmb = pick (modeOutComboA,    modeOutComboB,    modeOutComboC);
-	auto& sumBusCmb  = pick (sumBusComboA,     sumBusComboB,     sumBusComboC);
-	auto& filterPosCmb = pick (filterPosComboA, filterPosComboB, filterPosComboC);
-	auto& chaosDisp  = pick (chaosDisplayA,    chaosDisplayB,    chaosDisplayC);
-	auto& chaosFilterDisp = pick (chaosFilterDisplayA, chaosFilterDisplayB, chaosFilterDisplayC);
-	auto& expDisp    = pick (expDisplayA,      expDisplayB,      expDisplayC);
-
-	auto labelAreaForToggle = [] (const juce::ToggleButton& button)
-	{
-		if (button.getWidth() <= 0 || button.getHeight() <= 0)
-			return juce::Rectangle<int>();
-		const int boxSide = juce::jlimit (14, juce::jmax (14, button.getHeight() - 2),
-		                                  (int) std::lround (button.getHeight() * 0.65));
-		const int labelX = button.getX() + boxSide + 4 + 2;
-		return juce::Rectangle<int> (labelX, button.getY(), juce::jmax (0, button.getRight() - labelX), button.getHeight());
-	};
-
-	const bool expanded = (loaderIndex == 0) ? ioExpandedA_
-	                     : (loaderIndex == 1) ? ioExpandedB_
-	                     :                      ioExpandedC_;
-	const int modeComboLabelOffset = 21;
-	const int modeComboGapY = 8;
-	const int visualComboH = 38;
-	constexpr int loaderHeaderBlockH = 72;
-	constexpr int fileNameGapY = 2;
-	constexpr int filePostGapY = 2;
-	const int checkH = 42;
-	const int compactBottomSpacer = modeComboLabelOffset + gap * 2;
-	auto fitControlHeight = [] (juce::Rectangle<int> r, int h)
-	{
-		return r.withSizeKeepingCentre (r.getWidth(), juce::jmin (h, r.getHeight()));
-	};
-
-	if (expanded)
-	{
-		// Expanded IO view: IN, OUT, TILT, FILTER, PAN, MIX, MODE IN/OUT, CHAOS.
-		// CAB keeps the IR selector visible here so both loader views preserve file identity.
-		auto fileArea = area.removeFromTop (loaderHeaderBlockH - filePostGapY);
-		browseBtn.setBounds (fileArea.removeFromTop (buttonH));
-		browseBtn.setVisible (true);
-		fileArea.removeFromTop (fileNameGapY);
-		fileDisp.setBounds (fileArea);
-		fileDisp.setVisible (true);
-		area.removeFromTop (filePostGapY);
-
-		auto contentArea = area;
-		auto checkArea = contentArea.removeFromBottom (checkH);
-		contentArea.removeFromBottom (compactBottomSpacer);
-
-		const int layoutOverhead = (gap * 6) + modeComboLabelOffset + modeComboGapY + modeComboLabelOffset;
-		const int collapsedFixedVertical = (checkH * 2) + gap + compactBottomSpacer + (gap * 7);
-		const int expandedFixedVertical = checkH + compactBottomSpacer + layoutOverhead;
-		contentArea.removeFromBottom (juce::jmax (0, collapsedFixedVertical - expandedFixedVertical));
-		const int sliderH = juce::jmax (18, (contentArea.getHeight() - layoutOverhead) / 8);
-		const int expandedVisualSliderH = juce::jlimit (24, 32, sliderH);
-
-		auto sliderRow = contentArea.removeFromTop (sliderH);
-		in_.setBounds (fitControlHeight (sliderRow.removeFromLeft (sliderW), expandedVisualSliderH));
-		in_.setVisible (true);
-		contentArea.removeFromTop (gap);
-
-		sliderRow = contentArea.removeFromTop (sliderH);
-		out.setBounds (fitControlHeight (sliderRow.removeFromLeft (sliderW), expandedVisualSliderH));
-		out.setVisible (true);
-		contentArea.removeFromTop (gap);
-
-		sliderRow = contentArea.removeFromTop (sliderH);
-		tilt.setBounds (fitControlHeight (sliderRow.removeFromLeft (sliderW), expandedVisualSliderH));
-		tilt.setVisible (true);
-		contentArea.removeFromTop (gap);
-
-		sliderRow = contentArea.removeFromTop (sliderH);
-		filterBar.setBounds (fitControlHeight (sliderRow.removeFromLeft (sliderW), expandedVisualSliderH));
-		filterBar.setVisible (true);
-		contentArea.removeFromTop (gap);
-
-		sliderRow = contentArea.removeFromTop (sliderH);
-		pan.setBounds (fitControlHeight (sliderRow.removeFromLeft (sliderW), expandedVisualSliderH));
-		pan.setVisible (true);
-		contentArea.removeFromTop (gap);
-
-		sliderRow = contentArea.removeFromTop (sliderH);
-		mix.setBounds (fitControlHeight (sliderRow.removeFromLeft (sliderW), expandedVisualSliderH));
-		mix.setVisible (true);
-		contentArea.removeFromTop (gap);
-
-		// MODE IN / MODE OUT / F/T / SUM BUS combos (2x2 grid, same as SAT-TR)
-		const int modeComboW = (sliderW - gap) / 2;
-		const int comboSlotH = juce::jlimit (38, 48, sliderH + 14);
-		const int modeComboBlockH = modeComboLabelOffset + comboSlotH
-		                          + modeComboGapY + modeComboLabelOffset + comboSlotH;
-		const int modeBlockTopLimit = mix.getBottom() + gap;
-		const int modeBlockBottomLimit = checkArea.getY() - gap;
-		const int availableModeBlockH = juce::jmax (modeComboBlockH, modeBlockBottomLimit - modeBlockTopLimit);
-		const int modeVisualTop = modeBlockTopLimit + juce::jmax (0, (availableModeBlockH - modeComboBlockH) / 2);
-		const int modeY = modeVisualTop + modeComboLabelOffset;
-		const int modeX = contentArea.getX();
-		auto modeRow1 = juce::Rectangle<int> (modeX, modeY, sliderW, comboSlotH);
-		modeInCmb.setBounds  (fitControlHeight ({ modeRow1.getX(), modeRow1.getY(), modeComboW, comboSlotH }, visualComboH));
-		modeOutCmb.setBounds (fitControlHeight ({ modeRow1.getX() + modeComboW + gap, modeRow1.getY(), modeComboW, comboSlotH }, visualComboH));
-		modeInCmb.setVisible (true);
-		modeOutCmb.setVisible (true);
-		auto modeRow2 = juce::Rectangle<int> (modeX, modeY + comboSlotH + modeComboGapY + modeComboLabelOffset, sliderW, comboSlotH);
-		filterPosCmb.setBounds (fitControlHeight ({ modeRow2.getX(), modeRow2.getY(), modeComboW, comboSlotH }, visualComboH));
-		sumBusCmb.setBounds    (fitControlHeight ({ modeRow2.getX() + modeComboW + gap, modeRow2.getY(), modeComboW, comboSlotH }, visualComboH));
-		filterPosCmb.setVisible (true);
-		sumBusCmb.setVisible (true);
-
-		// CHSF + CHSD checkboxes - CHSF aligned with sliders, CHSD aligned with value column
-		constexpr int valuePadPx = 8;
-		const int chsfW = sliderW;
-		const int chsdX = checkArea.getX() + sliderW + valuePadPx;
-		const int chsdW = checkArea.getRight() - chsdX;
-		chaosFilter.setBounds (checkArea.getX(), checkArea.getY(), chsfW, checkH);
-		chaos.setBounds (chsdX, checkArea.getY(), chsdW, checkH);
-		chaosFilter.setVisible (true);
-		chaos.setVisible (true);
-		chaosFilterDisp.setBounds (labelAreaForToggle (chaosFilter));
-		chaosFilterDisp.setVisible (true);
-		chaosDisp.setBounds (labelAreaForToggle (chaos));
-		chaosDisp.setVisible (true);
-
-		// Hide collapsed-only controls
-		hp.setVisible (false);     lp.setVisible (false);
-		start.setVisible (false);  end.setVisible (false);
-		size.setVisible (false);   delay.setVisible (false);
-		fred.setVisible (false);
-		pos.setVisible (false);    reso.setVisible (false);
-		variation.setVisible (false);
-		inv.setVisible (false);    norm.setVisible (false);
-		rvs.setVisible (false);    exp.setVisible (false);   expDisp.setVisible (false);
-	}
-	else
-	{
-		// Collapsed main view: 8 sliders + two checkbox rows:
-		//   File selector + loaded filename
-		//   INV / NRM
-		//   RVS / EXP
-		auto fileArea = area.removeFromTop (loaderHeaderBlockH - filePostGapY);
-		browseBtn.setBounds (fileArea.removeFromTop (buttonH));
-		browseBtn.setVisible (true);
-		fileArea.removeFromTop (fileNameGapY);
-		fileDisp.setBounds (fileArea);
-		fileDisp.setVisible (true);
-		area.removeFromTop (filePostGapY);
-
-		auto contentArea = area;
-		auto rvsExpArea = contentArea.removeFromBottom (checkH);
-		contentArea.removeFromBottom (gap);
-		auto invNormArea = contentArea.removeFromBottom (checkH);
-		contentArea.removeFromBottom (compactBottomSpacer);
-
-		const int collapsedTotalGap = gap * 7; // 7 slider gaps between 8 slider rows.
-		const int collapsedSliderH = juce::jmax (20, (contentArea.getHeight() - collapsedTotalGap) / 8);
-		const int sliderH = collapsedSliderH;
-		const int collapsedVisualSliderH = juce::jlimit (24, 32, sliderH);
-
-		auto sliderRow = contentArea.removeFromTop (sliderH);
-		start.setBounds (fitControlHeight (sliderRow.removeFromLeft (sliderW), collapsedVisualSliderH));
-		start.setVisible (true);
-		contentArea.removeFromTop (gap);
-
-		sliderRow = contentArea.removeFromTop (sliderH);
-		end.setBounds (fitControlHeight (sliderRow.removeFromLeft (sliderW), collapsedVisualSliderH));
-		end.setVisible (true);
-		contentArea.removeFromTop (gap);
-
-		sliderRow = contentArea.removeFromTop (sliderH);
-		size.setBounds (fitControlHeight (sliderRow.removeFromLeft (sliderW), collapsedVisualSliderH));
-		size.setVisible (true);
-		contentArea.removeFromTop (gap);
-
-		sliderRow = contentArea.removeFromTop (sliderH);
-		fred.setBounds (fitControlHeight (sliderRow.removeFromLeft (sliderW), collapsedVisualSliderH));
-		fred.setVisible (true);
-		contentArea.removeFromTop (gap);
-
-		sliderRow = contentArea.removeFromTop (sliderH);
-		pos.setBounds (fitControlHeight (sliderRow.removeFromLeft (sliderW), collapsedVisualSliderH));
-		pos.setVisible (true);
-		contentArea.removeFromTop (gap);
-
-		sliderRow = contentArea.removeFromTop (sliderH);
-		reso.setBounds (fitControlHeight (sliderRow.removeFromLeft (sliderW), collapsedVisualSliderH));
-		reso.setVisible (true);
-		contentArea.removeFromTop (gap);
-
-		sliderRow = contentArea.removeFromTop (sliderH);
-		variation.setBounds (fitControlHeight (sliderRow.removeFromLeft (sliderW), collapsedVisualSliderH));
-		variation.setVisible (true);
-		contentArea.removeFromTop (gap);
-
-		sliderRow = contentArea.removeFromTop (sliderH);
-		delay.setBounds (fitControlHeight (sliderRow.removeFromLeft (sliderW), collapsedVisualSliderH));
-		delay.setVisible (true);
-
-		constexpr int valuePadPx = 8;
-		const int leftW = sliderW;
-		const int invNormRightX = invNormArea.getX() + sliderW + valuePadPx;
-		const int invNormRightW = invNormArea.getRight() - invNormRightX;
-		inv.setBounds  (invNormArea.getX(), invNormArea.getY(), leftW,  checkH);  inv.setVisible (true);
-		norm.setBounds (invNormRightX,      invNormArea.getY(), invNormRightW, checkH);  norm.setVisible (true);
-
-		const int rvsExpRightX = rvsExpArea.getX() + sliderW + valuePadPx;
-		const int rvsExpRightW = rvsExpArea.getRight() - rvsExpRightX;
-		rvs.setBounds (rvsExpArea.getX(), rvsExpArea.getY(), leftW,  checkH);  rvs.setVisible (true);
-		exp.setBounds (rvsExpRightX,      rvsExpArea.getY(), rvsExpRightW, checkH);  exp.setVisible (true);
-		expDisp.setBounds (labelAreaForToggle (exp));  expDisp.setVisible (true);
-
-		// Hide expanded-only controls
-		in_.setVisible (false);        out.setVisible (false);     tilt.setVisible (false);
-		filterBar.setVisible (false);  pan.setVisible (false);
-		mix.setVisible (false);
-		modeInCmb.setVisible (false);    modeOutCmb.setVisible (false);    sumBusCmb.setVisible (false); filterPosCmb.setVisible (false);
-		chaos.setVisible (false);      chaosFilter.setVisible (false);  chaosDisp.setVisible (false); chaosFilterDisp.setVisible (false);
-		hp.setVisible (false);         lp.setVisible (false);
-	}
+	TR::anchorLoaderPromptsOnMove (*this, promptOverlayActive, promptOverlay, lnf);
 }
 
-//==============================================================================
-//  Loader enabled/disabled visual state
-//==============================================================================
-bool CABTRAudioProcessorEditor::loaderHasLoadedIR (int loaderIndex) const
+void CABTRAudioProcessorEditor::parentHierarchyChanged()
 {
-	const auto* state = loaderIndex == 0 ? &audioProcessor.stateA
-	                  : loaderIndex == 1 ? &audioProcessor.stateB
-	                                     : &audioProcessor.stateC;
-
-	return state->currentFilePath.isNotEmpty()
-	    && state->impulseResponse.getNumSamples() > 0;
+	if (promptOverlayActive)
+		promptOverlay.toFront (false);
 }
 
-void CABTRAudioProcessorEditor::updateLoaderEnabledState (int loaderIndex)
-{
-	auto r = getLoaderRefs (loaderIndex);
-
-	const bool enabled = r.enableBtn.getToggleState();
-	const bool hasIR = loaderHasLoadedIR (loaderIndex);
-	const bool loaderReady = enabled && hasIR;
-	const bool fileInteractive = enabled;
-	const float fileAlpha = enabled ? 1.0f : 0.35f;
-	const float alpha = loaderReady ? 1.0f : 0.35f;
-	const bool interactive = loaderReady;
-
-	juce::Component* fileComponents[] = {
-		&r.browseBtn, &r.fileDisp,
-	};
-
-	for (auto* c : fileComponents)
-	{
-		c->setAlpha (fileAlpha);
-		c->setEnabled (fileInteractive);
-	}
-
-	juce::Component* components[] = {
-		&r.hp, &r.lp, &r.in, &r.out, &r.tilt,
-		&r.start, &r.end, &r.size, &r.pan, &r.fred, &r.pos, &r.reso, &r.variation, &r.delay,
-		&r.inv, &r.norm, &r.rvs, &r.exp, &r.expDisp, &r.chaos, &r.chaosFilter, &r.chaosDisp, &r.chaosFilterDisp,
-		&r.modeIn, &r.modeOut, &r.sumBus, &r.filterPos,
-		&r.filterBar, &r.mix
-	};
-
-	for (auto* c : components)
-	{
-		c->setAlpha (alpha);
-		c->setEnabled (interactive);
-	}
-
-	repaint();
-}
-
-//==============================================================================
-//  Callbacks
-//==============================================================================
+// ============================================================================
+//  timerCallback
+// ============================================================================
 void CABTRAudioProcessorEditor::timerCallback()
 {
-	// Update file display labels if paths exist but labels show "No file loaded"
-	juce::Label*  fileDisps[]    = { &fileDisplayA, &fileDisplayB, &fileDisplayC };
-	juce::String* currentFiles[] = { &currentFileA, &currentFileB, &currentFileC };
-	juce::File*   currentDirs[]  = { &currentFolderA, &currentFolderB, &currentFolderC };
-	const juce::String* paths[]  = { &audioProcessor.stateA.currentFilePath,
-	                                  &audioProcessor.stateB.currentFilePath,
-	                                  &audioProcessor.stateC.currentFilePath };
+	updateIoFxMeterSliders();
 
-	for (int i = 0; i < 3; ++i)
-	{
-		if (paths[i]->isNotEmpty() && fileDisps[i]->getText() == "No file loaded")
-		{
-			juce::File f (*paths[i]);
-			if (f.existsAsFile())
-			{
-				*currentFiles[i] = f.getFileName();
-				*currentDirs[i]  = f.getParentDirectory();
-				fileDisps[i]->setText (*currentFiles[i], juce::dontSendNotification);
-				updateLoaderEnabledState (i);
-				legendDirty = true;
-			}
-		}
-	}
-	
-	// Sync filter bars from processor
 	filterBarA_.updateFromProcessor();
 	filterBarB_.updateFromProcessor();
 	filterBarC_.updateFromProcessor();
 
-	// Keep dual mix bar markers up to date + visibility swap
 	{
 		const float prevDry = dualMixBar_.getDryLevel();
 		const float prevWet = dualMixBar_.getWetLevel();
 		dualMixBar_.updateFromProcessor();
 		const bool isSendMode = mixModeCombo.getSelectedId() == 2;
 
-		// Refresh legend when levels change in SEND mode
 		if (isSendMode && (dualMixBar_.getDryLevel() != prevDry || dualMixBar_.getWetLevel() != prevWet))
 		{
 			refreshLegendTextCache();
@@ -2893,7 +1447,6 @@ void CABTRAudioProcessorEditor::timerCallback()
 		}
 	}
 
-	// CRT effect animation
 	if (crtEnabled)
 	{
 		crtTime += 1.0f / (float) kCrtTimerHz;
@@ -2902,27 +1455,21 @@ void CABTRAudioProcessorEditor::timerCallback()
 	}
 }
 
+// ============================================================================
+//  sliderValueChanged
+// ============================================================================
 void CABTRAudioProcessorEditor::sliderValueChanged (juce::Slider* slider)
 {
 	legendDirty = true;
 
-	if (slider == nullptr)
-	{
-		repaint();
-		return;
-	}
+	if (slider == nullptr) { repaint(); return; }
 
-	auto repaintArea = [this] (juce::Rectangle<int> area)
-	{
+	auto repaintArea = [this] (juce::Rectangle<int> area) {
 		area = area.expanded (8, 6).getIntersection (getLocalBounds());
-		if (area.isEmpty())
-			repaint();
-		else
-			repaint (area);
+		if (area.isEmpty()) repaint(); else repaint (area);
 	};
 
-	auto repaintFooterSlider = [&] (juce::Slider& footerSlider, int valueWidthPx)
-	{
+	auto repaintFooterSlider = [&] (juce::Slider& footerSlider, int valueWidthPx) {
 		const auto valueArea = footerExpanded_
 			? makeExpandedFooterValueArea (cachedFooterPanelArea_.getRight(), footerSlider.getBounds())
 			: makeFooterValueArea (footerSlider.getBounds(), valueWidthPx);
@@ -2933,14 +1480,12 @@ void CABTRAudioProcessorEditor::sliderValueChanged (juce::Slider* slider)
 	{
 		auto refs = getLoaderRefs (loader);
 		const int colR = columnRight_[loader];
-
-		if (colR <= 0)
-			continue;
+		if (colR <= 0) continue;
 
 		juce::Slider* loaderSliders[kNumCachedParams] = {
 			&refs.hp, &refs.lp, &refs.in, &refs.out, &refs.tilt,
-			&refs.start, &refs.end, &refs.size, &refs.pan,
-			&refs.fred, &refs.pos, &refs.reso, &refs.variation, &refs.delay, &refs.mix
+			&refs.start, &refs.end, &refs.size, &refs.offset, &refs.pan, &refs.fred, &refs.pos, &refs.reso, &refs.variation,
+			&refs.mix
 		};
 
 		for (auto* s : loaderSliders)
@@ -2953,60 +1498,69 @@ void CABTRAudioProcessorEditor::sliderValueChanged (juce::Slider* slider)
 		}
 	}
 
-	if (slider == &globalMixSlider)
-	{
-		repaintFooterSlider (globalMixSlider, kFooterMixValueWidthPx);
-		return;
-	}
-
-	if (slider == &globalOutputSlider)
-	{
-		repaintFooterSlider (globalOutputSlider, kFooterDbValueWidthPx);
-		return;
-	}
-
-	if (slider == &limThresholdSlider)
-	{
-		repaintFooterSlider (limThresholdSlider, kFooterDbValueWidthPx);
-		return;
-	}
+	if (slider == &globalMixSlider)      { repaintFooterSlider (globalMixSlider, kFooterMixValueWidthPx); return; }
+	if (slider == &globalOutputSlider)   { repaintFooterSlider (globalOutputSlider, kFooterDbValueWidthPx); return; }
+	if (slider == &limThresholdSlider)   { repaintFooterSlider (limThresholdSlider, kFooterDbValueWidthPx); return; }
 
 	repaint();
 }
 
+// ============================================================================
+//  buttonClicked
+// ============================================================================
 void CABTRAudioProcessorEditor::buttonClicked (juce::Button* button)
 {
-	juce::TextButton* browseBtns[] = { &browseButtonA, &browseButtonB, &browseButtonC };
-	for (int i = 0; i < 3; ++i)
+	if (button == &browseButtonA) { openFileExplorer (0); return; }
+	if (button == &browseButtonB) { openFileExplorer (1); return; }
+	if (button == &browseButtonC) { openFileExplorer (2); return; }
+
+	if (button == &irClearButtonA || button == &irClearButtonB || button == &irClearButtonC)
 	{
-		if (button == browseBtns[i])
-		{
-			openFileExplorer (i);
-			return;
-		}
+		const int loaderIndex = (button == &irClearButtonB) ? 1 : (button == &irClearButtonC) ? 2 : 0;
+		loadIRFile (juce::String(), loaderIndex);
+		updateFileDisplayLabels (currentFileA, currentFileB, currentFileC);
+		updateLoaderEnabledState (loaderIndex);
+		legendDirty = true;
+		refreshLegendTextCache();
+		resized();
+		repaint();
+		return;
 	}
 }
 
+// ============================================================================
+//  comboBoxChanged
+// ============================================================================
 void CABTRAudioProcessorEditor::comboBoxChanged (juce::ComboBox* combo)
 {
-	juce::ignoreUnused (combo);
+	for (int i = 0; i < 3; ++i)
+	{
+		auto refs = getLoaderRefs (i);
+		if (combo == &refs.loaderType)
+		{
+			updateLoaderEnabledState (i);
+			resized();
+			break;
+		}
+	}
+
+	legendDirty = true;
+	repaint();
 }
 
-void CABTRAudioProcessorEditor::applyCrtState (bool enabled)
-{
-	crtEnabled = enabled;
-	crtEffect.setEnabled (crtEnabled);
-	setComponentEffect (crtEnabled ? &crtEffect : nullptr);
-	crtTime = 0.0f;
-	stopTimer();
-	startTimerHz (crtEnabled ? kCrtTimerHz : kIdleTimerHz);
-}
-
+// ============================================================================
+//  parameterChanged
+// ============================================================================
 void CABTRAudioProcessorEditor::parameterChanged (const juce::String& paramID, float newValue)
 {
-	if (paramID == CABTRAudioProcessor::kParamUiFxTail)
+	if (paramID == CABTRAudioProcessor::kParamUiFxTail) { applyCrtState (newValue > 0.5f); return; }
+	if (paramID == CABTRAudioProcessor::kParamUiIoFx)
 	{
-		applyCrtState (newValue > 0.5f);
+		ioFxEnabled = newValue > 0.5f;
+		stopTimer();
+		startTimerHz (crtEnabled ? kCrtTimerHz : (ioFxEnabled ? kMeterTimerHz : kIdleTimerHz));
+		updateIoFxMeterSliders();
+		repaint();
 		return;
 	}
 
@@ -3026,407 +1580,78 @@ void CABTRAudioProcessorEditor::parameterChanged (const juce::String& paramID, f
 			return;
 		}
 	}
+
+	const char* loaderTypeIds[] = { CABTRAudioProcessor::kParamLoaderTypeA,
+	                                CABTRAudioProcessor::kParamLoaderTypeB,
+	                                CABTRAudioProcessor::kParamLoaderTypeC };
+	for (int i = 0; i < 3; ++i)
+	{
+		if (paramID == loaderTypeIds[i])
+		{
+			const int idx = i;
+			juce::MessageManager::callAsync ([safeThis = juce::Component::SafePointer<CABTRAudioProcessorEditor> (this), idx] ()
+			{
+				if (safeThis != nullptr)
+				{
+					safeThis->updateLoaderEnabledState (idx);
+					safeThis->resized();
+				}
+			});
+			return;
+		}
+	}
 }
 
-//==============================================================================
-//  File Operations
-//==============================================================================
+// ============================================================================
+//  updateIoFxMeterSliders
+// ============================================================================
+void CABTRAudioProcessorEditor::updateIoFxMeterSliders()
+{
+	TR::updateIoFxMeterSlidersShared (
+		ioFxEnabled, paletteState.useCustom, paletteState.defaultColours, paletteState.customColours,
+		[this](int i) { return getLoaderRefs (i); },
+		[this](int i) { return audioProcessor.getLoaderInputMeterPeak (i); },
+		[this](int i) { return audioProcessor.getLoaderOutputMeterPeak (i); },
+		[this]()     { return audioProcessor.getGlobalOutputMeterPeak(); },
+		globalOutputSlider);
+}
+
+// ============================================================================
+//  updateFileDisplayLabels
+// ============================================================================
 void CABTRAudioProcessorEditor::updateFileDisplayLabels (const juce::String& pathA, const juce::String& pathB, const juce::String& pathC)
 {
-	const juce::String* paths[]      = { &pathA,        &pathB,        &pathC };
-	juce::String*       curFiles[]   = { &currentFileA, &currentFileB, &currentFileC };
-	juce::File*         curFolders[] = { &currentFolderA, &currentFolderB, &currentFolderC };
-	juce::Label*        displays[]   = { &fileDisplayA, &fileDisplayB, &fileDisplayC };
+	IRFileLabel* displays[] = { &fileDisplayA, &fileDisplayB, &fileDisplayC };
+	BrowseButton* browseButtons[] = { &browseButtonA, &browseButtonB, &browseButtonC };
+	juce::File* folders[] = { &currentFolderA, &currentFolderB, &currentFolderC };
+	const juce::String paths[] = { pathA, pathB, pathC };
 
 	for (int i = 0; i < 3; ++i)
 	{
-		if (paths[i]->isNotEmpty())
+		if (paths[i].isNotEmpty())
 		{
-			juce::File f (*paths[i]);
-			if (f.existsAsFile())
-			{
-				*curFiles[i]   = f.getFileName();
-				*curFolders[i] = f.getParentDirectory();
-				displays[i]->setText (*curFiles[i], juce::dontSendNotification);
-			}
+			juce::File file (paths[i]);
+			const auto parent = file.getParentDirectory();
+			if (parent.exists() && parent.isDirectory())
+				*folders[i] = parent;
+			displays[i]->setText (file.getFileName(), juce::dontSendNotification);
+			displays[i]->setTooltip (paths[i]);
+			browseButtons[i]->setTooltip (file.getFileName());
 		}
 		else
 		{
-			*curFiles[i] = "";
 			displays[i]->setText ("No file loaded", juce::dontSendNotification);
+			displays[i]->setTooltip ("Drop or browse a .wav IR");
+			browseButtons[i]->setTooltip ("No file loaded");
 		}
 
 		updateLoaderEnabledState (i);
 	}
 }
 
-void CABTRAudioProcessorEditor::openFileExplorer (int loaderIndex)
-{
-	using namespace TR;
-
-	lnf.setScheme (activeScheme);
-	setPromptOverlayActive (true);
-
-	auto* aw = new juce::AlertWindow ("", "", juce::MessageBoxIconType::NoIcon);
-	juce::Component::SafePointer<CABTRAudioProcessorEditor> safeThis (this);
-	juce::Component::SafePointer<juce::AlertWindow> safeAw (aw);
-	aw->setLookAndFeel (&lnf);
-	
-	// Set background from palette
-	aw->setColour (juce::AlertWindow::backgroundColourId, activeScheme.bg);
-
-	// Use standard prompt width, taller height for file list
-	constexpr int browserMinWidth = 320;
-	const int browserWidth = juce::jlimit (browserMinWidth,
-	                                       TR::kPromptWidth,
-	                                       juce::jmax (browserMinWidth, getWidth() - 24));
-	constexpr int browserHeight = 420;
-
-	// Create file list model and ListBox
-	auto* fileModel = new FileListModel (activeScheme);
-	auto* listBox = new juce::ListBox ("", fileModel); // No label
-	auto* parentFolderLabel = new PopupClickableLabel ("parent", "..");
-	auto* fileListFrame = new BrowserListFrame (activeScheme);
-
-	// Add current path label at the top
-	auto& startFolder = loaderIndex == 0 ? currentFolderA : (loaderIndex == 1 ? currentFolderB : currentFolderC);
-	auto* pathLabel = new juce::Label ("Path", getDisplayBrowserPath (startFolder));
-	pathLabel->setFont (juce::Font (juce::FontOptions (13.0f)));
-	pathLabel->setColour (juce::Label::textColourId, activeScheme.text);
-	pathLabel->setJustificationType (juce::Justification::centredLeft);
-	pathLabel->setMinimumHorizontalScale (0.5f);
-
-	// Add drive selection dropdown
-	auto* driveCombo = new juce::ComboBox ("Drives");
-	driveCombo->setLookAndFeel (&lnf);
-	
-	// Create SafePointers for all UI components to prevent use-after-free
-	juce::Component::SafePointer<juce::ListBox> safeListBox (listBox);
-	juce::Component::SafePointer<juce::Label> safePathLabel (pathLabel);
-	juce::Component::SafePointer<juce::ComboBox> safeDriveCombo (driveCombo);
-	juce::Component::SafePointer<PopupClickableLabel> safeParentFolderLabel (parentFolderLabel);
-	juce::Component::SafePointer<BrowserListFrame> safeFileListFrame (fileListFrame);
-	auto refreshBrowserLayout = std::make_shared<std::function<void()>>();
-	auto refreshFolderUi = [fileModel, safeListBox, safePathLabel, safeDriveCombo,
-	                        safeParentFolderLabel, safeFileListFrame, refreshBrowserLayout]
-	                       (const juce::File& folder, bool updateDriveSelection) mutable
-	{
-		fileModel->setCurrentFolder (folder);
-		fileModel->selectedRow = -1;
-
-		if (safeListBox != nullptr)
-		{
-			safeListBox->updateContent();
-			safeListBox->deselectAllRows();
-			if (fileModel->getNumRows() > 0)
-				safeListBox->scrollToEnsureRowIsOnscreen (0);
-			safeListBox->repaint();
-		}
-
-		if (safePathLabel != nullptr)
-			safePathLabel->setText (getDisplayBrowserPath (folder), juce::dontSendNotification);
-
-		const bool hasParent = getNavigableParentFolder (folder).exists();
-		if (safeParentFolderLabel != nullptr)
-			safeParentFolderLabel->setVisible (hasParent);
-		if (safeFileListFrame != nullptr)
-			safeFileListFrame->setParentRow (hasParent, safeListBox != nullptr ? safeListBox->getRowHeight() : 24);
-
-		if (updateDriveSelection && safeDriveCombo != nullptr)
-		{
-			const auto folderPath = getCanonicalBrowserPath (folder);
-			for (int i = 0; i < safeDriveCombo->getNumItems(); ++i)
-			{
-				if (folderPath.startsWithIgnoreCase (getCanonicalBrowserPath (juce::File (safeDriveCombo->getItemText (i)))))
-				{
-					safeDriveCombo->setSelectedItemIndex (i, juce::dontSendNotification);
-					break;
-				}
-			}
-		}
-
-		if (refreshBrowserLayout != nullptr && *refreshBrowserLayout)
-			(*refreshBrowserLayout)();
-	};
-	
-	// Populate with available drives (Windows A: to Z:)
-	int driveIdx = 1;
-	for (char driveLetter = 'A'; driveLetter <= 'Z'; ++driveLetter)
-	{
-		const juce::String drivePath = getDisplayDrivePath (driveLetter);
-		juce::File driveFile (drivePath);
-		if (driveFile.exists())
-		{
-			driveCombo->addItem (drivePath, driveIdx++);
-		}
-	}
-	
-	// Set current drive based on folder path
-	auto currentFolder = startFolder;
-	const auto folderPath = getCanonicalBrowserPath (currentFolder);
-	int selectedDriveIdx = -1;
-	for (int i = 0; i < driveCombo->getNumItems(); ++i)
-	{
-		if (folderPath.startsWithIgnoreCase (getCanonicalBrowserPath (juce::File (driveCombo->getItemText (i)))))
-		{
-			selectedDriveIdx = i;
-			break;
-		}
-	}
-	if (selectedDriveIdx >= 0)
-		driveCombo->setSelectedItemIndex (selectedDriveIdx, juce::dontSendNotification);
-	else
-		driveCombo->setTextWhenNothingSelected (getDisplayDrivePath ('C'));
-
-	refreshFolderUi (currentFolder, false);
-
-	// Drive selection callback
-	driveCombo->onChange = [safeDriveCombo, refreshFolderUi]() mutable
-	{
-		if (safeDriveCombo == nullptr)
-			return;
-			
-		auto selectedDrive = safeDriveCombo->getText();
-		auto driveFile = juce::File (selectedDrive);
-		
-		if (driveFile.exists() && driveFile.isDirectory())
-			refreshFolderUi (driveFile, false);
-	};
-
-	parentFolderLabel->onClick = [fileModel, refreshFolderUi]() mutable
-	{
-		auto parent = getNavigableParentFolder (fileModel->currentFolder);
-		if (parent.exists() && parent.isDirectory())
-			refreshFolderUi (parent, true);
-	};
-
-	fileModel->onNavigateInto = [refreshFolderUi] (const juce::File& folder) mutable
-	{
-		// Safety check: ensure it's a valid directory
-		if (! folder.exists() || ! folder.isDirectory())
-			return;
-
-		refreshFolderUi (folder, true);
-	};
-
-	fileModel->onFileSelected = [safeThis, safeAw, loaderIndex] (const juce::File& file) mutable
-	{
-		if (safeThis == nullptr || safeAw == nullptr)
-			return;
-			
-		// Only close dialog for valid audio files - actual load happens in modal callback
-		if (file.existsAsFile() && file.getSize() > 0)
-			safeAw->exitModalState (1);
-	};
-
-	// Style the ListBox; the fixed parent row and scrolling list share one frame.
-	listBox->setColour (juce::ListBox::backgroundColourId, activeScheme.bg);
-	listBox->setColour (juce::ListBox::outlineColourId, activeScheme.fg);
-	listBox->setOutlineThickness (0);
-	listBox->setRowHeight (24);
-	listBox->setMultipleSelectionEnabled (false);
-	parentFolderLabel->setFont (juce::Font (juce::FontOptions (15.0f)));
-	parentFolderLabel->setColour (juce::Label::backgroundColourId, activeScheme.bg);
-	parentFolderLabel->setColour (juce::Label::textColourId, activeScheme.text);
-	parentFolderLabel->setColour (juce::Label::outlineColourId, activeScheme.bg);
-	parentFolderLabel->setJustificationType (juce::Justification::centredLeft);
-	parentFolderLabel->setBorderSize (juce::BorderSize<int> (0, 8, 0, 8));
-	parentFolderLabel->setVisible (getNavigableParentFolder (fileModel->currentFolder).exists());
-	fileListFrame->setParentRow (parentFolderLabel->isVisible(), listBox->getRowHeight());
-
-	// Build browser panel - same container pattern as export prompt
-	auto* browserPanel = new juce::Component();
-	constexpr int margin = TR::kPromptInnerMargin;
-	constexpr int driveLabelH = 18;
-	constexpr int driveComboH = 28;
-	constexpr int pathLabelH = 24;
-	constexpr int componentGap = 4;
-	const int panelW = browserWidth - (margin * 2);
-
-	auto labelFont = lnf.getAlertWindowMessageFont();
-	labelFont.setHeight (labelFont.getHeight() * 1.20f);
-	auto boldFont = labelFont;
-	boldFont.setBold (true);
-
-	int py = 0;
-
-	auto* drivesLabel = new juce::Label ("", "DRIVES");
-	drivesLabel->setFont (boldFont);
-	drivesLabel->setColour (juce::Label::textColourId, activeScheme.text);
-	drivesLabel->setJustificationType (juce::Justification::centredLeft);
-	drivesLabel->setBounds (0, py, panelW, driveLabelH);
-	browserPanel->addAndMakeVisible (drivesLabel);
-	py += driveLabelH;
-
-	driveCombo->setBounds (0, py, panelW, driveComboH);
-	browserPanel->addAndMakeVisible (driveCombo);
-	py += driveComboH + componentGap;
-
-	auto* pathTitleLabel = new juce::Label ("", "PATH");
-	pathTitleLabel->setFont (boldFont);
-	pathTitleLabel->setColour (juce::Label::textColourId, activeScheme.text);
-	pathTitleLabel->setJustificationType (juce::Justification::centredLeft);
-	pathTitleLabel->setBounds (0, py, panelW, driveLabelH);
-	browserPanel->addAndMakeVisible (pathTitleLabel);
-	py += driveLabelH;
-
-	pathLabel->setBounds (0, py, panelW, pathLabelH);
-	browserPanel->addAndMakeVisible (pathLabel);
-	py += pathLabelH + componentGap;
-
-	const int fileListStartY = py;
-	constexpr int parentRowH = 24;
-	fileListFrame->setBounds (0, py, panelW, parentRowH + 200);
-	fileListFrame->addAndMakeVisible (parentFolderLabel);
-	fileListFrame->addAndMakeVisible (listBox);
-	browserPanel->addAndMakeVisible (fileListFrame);
-	browserPanel->setSize (panelW, py + parentRowH + 200);
-
-	aw->addCustomComponent (browserPanel);
-
-	// Buttons
-	aw->addButton ("SELECT", 1, juce::KeyPress (juce::KeyPress::returnKey));
-	aw->addButton ("CANCEL", 0, juce::KeyPress (juce::KeyPress::escapeKey));
-
-	aw->setSize (browserWidth, browserHeight);
-	finalizePromptButtons (*aw, lnf);
-
-	// Reposition browser panel between top and button row
-	{
-		const int buttonsTop = TR::getAlertButtonsTop (*aw);
-		const int bodyTop    = TR::kPromptBodyTopPad;
-		const int bodyBottom = buttonsTop - TR::kPromptBodyBottomPad;
-		const int headerH    = fileListStartY;  // everything above the fixed parent row / list
-		const int listAreaH  = juce::jmax (60, bodyBottom - bodyTop - headerH);
-		const int panelX     = (browserWidth - panelW) / 2;
-
-		*refreshBrowserLayout = [safeParentFolderLabel, safeListBox, safeFileListFrame,
-		                         fileListStartY, panelW, listAreaH, parentRowH]() mutable
-		{
-			const bool showParent = safeParentFolderLabel != nullptr && safeParentFolderLabel->isVisible();
-			const int fixedParentH = showParent ? parentRowH : 0;
-			constexpr int frameInset = BrowserListFrame::outlineThickness;
-			const int innerW = juce::jmax (0, panelW - (frameInset * 2));
-
-			if (safeFileListFrame != nullptr)
-			{
-				safeFileListFrame->setBounds (0, fileListStartY, panelW, listAreaH);
-				safeFileListFrame->setParentRow (showParent, parentRowH);
-			}
-			if (safeParentFolderLabel != nullptr)
-				safeParentFolderLabel->setBounds (frameInset, frameInset, innerW, fixedParentH);
-			if (safeListBox != nullptr)
-				safeListBox->setBounds (frameInset, frameInset + fixedParentH,
-				                        innerW, juce::jmax (24, listAreaH - fixedParentH - (frameInset * 2)));
-		};
-
-		if (*refreshBrowserLayout)
-			(*refreshBrowserLayout)();
-
-		browserPanel->setSize (panelW, headerH + listAreaH);
-		browserPanel->setBounds (panelX, bodyTop, panelW, headerH + listAreaH);
-	}
-
-	// Embed in overlay instead of modal
-	if (safeThis != nullptr)
-	{
-		fitAlertWindowToEditor (*aw, safeThis.getComponent(), nullptr);
-		embedAlertWindowInOverlay (safeThis.getComponent(), aw);
-	}
-
-	aw->enterModalState (true, juce::ModalCallbackFunction::create ([safeThis, aw, fileModel, listBox, pathLabel, driveCombo, drivesLabel, pathTitleLabel, parentFolderLabel, fileListFrame, browserPanel, safeListBox, safePathLabel, safeDriveCombo, loaderIndex] (int result) mutable
-	{
-		std::unique_ptr<juce::AlertWindow> killer (aw);
-
-		auto cleanupBrowser = [&]()
-		{
-			// CRITICAL: Clear all callbacks BEFORE deleting objects to prevent use-after-free
-			fileModel->onNavigateInto = nullptr;
-			fileModel->onFileSelected = nullptr;
-			parentFolderLabel->onClick = nullptr;
-			driveCombo->onChange = nullptr;
-
-			browserPanel->removeAllChildren();
-			fileListFrame->removeAllChildren();
-
-			delete driveCombo;
-			delete drivesLabel;
-			delete pathTitleLabel;
-			delete pathLabel;
-			delete parentFolderLabel;
-			delete listBox;
-			delete fileModel;
-			delete fileListFrame;
-			delete browserPanel;
-		};
-
-		if (safeThis == nullptr)
-		{
-			cleanupBrowser();
-			return;
-		}
-		
-		const bool shouldSelect = (result == 1);
-
-		if (shouldSelect && fileModel->selectedRow >= 0 && fileModel->selectedRow < fileModel->items.size())
-		{
-			auto& item = fileModel->items.getReference (fileModel->selectedRow);
-			
-			// Only load valid files, not directories or empty files
-			if (! item.isDirectory && item.file.existsAsFile() && item.file.getSize() > 0)
-			{
-				safeThis->loadIRFile (item.file.getFullPathName(), loaderIndex);
-			}
-		}
-		
-		// Update currentFolder ONLY here in modal callback (safe, synchronous)
-		if (loaderIndex == 0)
-			safeThis->currentFolderA = fileModel->currentFolder;
-		else if (loaderIndex == 1)
-			safeThis->currentFolderB = fileModel->currentFolder;
-		else
-			safeThis->currentFolderC = fileModel->currentFolder;
-
-		cleanupBrowser();
-		safeThis->setPromptOverlayActive (false);
-	}), true);
-}
-
-void CABTRAudioProcessorEditor::browseToParentFolder (int loaderIndex)
-{
-	auto& currentFolder = loaderIndex == 0 ? currentFolderA : (loaderIndex == 1 ? currentFolderB : currentFolderC);
-	auto parent = currentFolder.getParentDirectory();
-	
-	if (parent.exists())
-		currentFolder = parent;
-
-}
-
-void CABTRAudioProcessorEditor::loadIRFile (const juce::String& path, int loaderIndex)
-{
-	// Safety check: ensure file exists and is not a directory
-	juce::File file (path);
-	if (! file.existsAsFile() || file.isDirectory() || file.getSize() == 0)
-		return;
-	
-	juce::String*    curFiles[]  = { &currentFileA,  &currentFileB,  &currentFileC };
-	juce::Label*     displays[]  = { &fileDisplayA,  &fileDisplayB,  &fileDisplayC };
-	CABTRAudioProcessor::IRLoaderState* states[] = { &audioProcessor.stateA, &audioProcessor.stateB, &audioProcessor.stateC };
-
-	const int idx = juce::jlimit (0, 2, loaderIndex);
-	const auto nativePath = file.getFullPathName();
-	*curFiles[idx] = file.getFileName();
-	displays[idx]->setText (file.getFileName(), juce::dontSendNotification);
-	audioProcessor.loadImpulseResponse (*states[idx], nativePath);
-	updateLoaderEnabledState (idx);
-	legendDirty = true;
-	refreshLegendTextCache();
-	repaint();
-}
-
-//==============================================================================
-//  Mouse Events
-//==============================================================================
+// ============================================================================
+//  mouse events
+// ============================================================================
 void CABTRAudioProcessorEditor::mouseDown (const juce::MouseEvent& e)
 {
 	const auto p = e.getEventRelativeTo (this).getPosition();
@@ -3449,7 +1674,6 @@ void CABTRAudioProcessorEditor::mouseDown (const juce::MouseEvent& e)
 		}
 	}
 
-	// Toggle IO section expand/collapse (per-loader independent)
 	{
 		struct { juce::Rectangle<int>& area; bool& state; int idx; } bars[] = {
 			{ cachedToggleBarAreaA_, ioExpandedA_, 0 },
@@ -3460,8 +1684,14 @@ void CABTRAudioProcessorEditor::mouseDown (const juce::MouseEvent& e)
 		{
 			if (b.area.contains (p))
 			{
-				b.state = ! b.state;
-				audioProcessor.setUiIoExpanded (b.idx, b.state);
+				const bool newState = ! b.state;
+				if (visibleLoaderCount_ == 1)
+					syncSingleLoaderIoExpandedState (newState);
+				else
+				{
+					b.state = newState;
+					audioProcessor.setUiIoExpanded (b.idx, b.state);
+				}
 				resized();
 				repaint();
 				return;
@@ -3469,74 +1699,81 @@ void CABTRAudioProcessorEditor::mouseDown (const juce::MouseEvent& e)
 		}
 	}
 
-	// Click on gear icon opens info popup (with Graphics button inside)
 	if (getInfoIconArea().contains (p))
 	{
 		openInfoPopup();
 		return;
 	}
 
-	// Click on export icon opens export prompt
 	if (getExportIconArea().contains (p))
 	{
 		openExportPrompt();
 		return;
 	}
 
-	// EXP/CHAOS checkboxes: left-click is handled by the button, right-click opens the advanced prompt.
 	{
 		juce::ToggleButton* enableBtns[]      = { &enableButtonA,  &enableButtonB,  &enableButtonC };
-		juce::ToggleButton* expBtns[]         = { &expButtonA,     &expButtonB,     &expButtonC };
-		juce::Label*        expDisps[]        = { &expDisplayA,    &expDisplayB,    &expDisplayC };
 		juce::ToggleButton* chaosBtns[]       = { &chaosButtonA,   &chaosButtonB,   &chaosButtonC };
 		juce::ToggleButton* chaosFilterBtns[] = { &chaosFilterButtonA, &chaosFilterButtonB, &chaosFilterButtonC };
 		juce::Label*        chaosDisps[]      = { &chaosDisplayA,  &chaosDisplayB,  &chaosDisplayC };
 		juce::Label*        chaosFilterDisps[]= { &chaosFilterDisplayA, &chaosFilterDisplayB, &chaosFilterDisplayC };
+		juce::ToggleButton* envBtns[]         = { &envButtonA,     &envButtonB,     &envButtonC };
+		juce::Label*        envDisps[]        = { &envDisplayA,    &envDisplayB,    &envDisplayC };
+		juce::ToggleButton* expBtns[]         = { &expButtonA,     &expButtonB,     &expButtonC };
+		juce::Label*        expDisps[]        = { &expDisplayA,    &expDisplayB,    &expDisplayC };
 
 		for (int i = 0; i < 3; ++i)
 		{
-			if (! enableBtns[i]->getToggleState() || ! loaderHasLoadedIR (i))
+			if (! enableBtns[i]->getToggleState())
 				continue;
+
+			const bool hitChaosFilter = chaosFilterDisps[i]->isVisible()
+				&& chaosFilterDisps[i]->getBounds().contains (p);
+			const bool hitChaos = !hitChaosFilter
+				&& chaosDisps[i]->isVisible()
+				&& chaosDisps[i]->getBounds().contains (p);
+
+			if (hitChaosFilter)
+			{
+				if (e.mods.isPopupMenu())
+					openChaosPrompt (i, true);
+				else if (chaosFilterBtns[i]->isEnabled())
+					chaosFilterBtns[i]->setToggleState (! chaosFilterBtns[i]->getToggleState(), juce::sendNotificationSync);
+				return;
+			}
+			if (hitChaos)
+			{
+				if (e.mods.isPopupMenu())
+					openChaosPrompt (i, false);
+				else if (chaosBtns[i]->isEnabled())
+					chaosBtns[i]->setToggleState (! chaosBtns[i]->getToggleState(), juce::sendNotificationSync);
+				return;
+			}
+
+			const bool hitEnv = envDisps[i]->isVisible()
+				&& envDisps[i]->getBounds().contains (p);
+			if (hitEnv)
+			{
+				if (e.mods.isPopupMenu())
+					openEnvPrompt (i);
+				else if (envBtns[i]->isEnabled())
+					envBtns[i]->setToggleState (! envBtns[i]->getToggleState(), juce::sendNotificationSync);
+				return;
+			}
 
 			const bool hitExp = expDisps[i]->isVisible()
 				&& expDisps[i]->getBounds().contains (p);
-
 			if (hitExp)
 			{
 				if (e.mods.isPopupMenu())
 					openExpPrompt (i);
-				else
+				else if (expBtns[i]->isEnabled())
 					expBtns[i]->setToggleState (! expBtns[i]->getToggleState(), juce::sendNotificationSync);
-				return;
-			}
-
-			const bool hitFilter = chaosFilterDisps[i]->isVisible()
-				&& chaosFilterDisps[i]->getBounds().contains (p);
-
-			const bool hitDelay = !hitFilter
-				&& chaosDisps[i]->isVisible()
-				&& chaosDisps[i]->getBounds().contains (p);
-
-			if (hitFilter)
-			{
-				if (e.mods.isPopupMenu())
-					openChaosPrompt (i, true);
-				else
-					chaosFilterBtns[i]->setToggleState (! chaosFilterBtns[i]->getToggleState(), juce::sendNotificationSync);
-				return;
-			}
-			if (hitDelay)
-			{
-				if (e.mods.isPopupMenu())
-					openChaosPrompt (i, false);
-				else
-					chaosBtns[i]->setToggleState (! chaosBtns[i]->getToggleState(), juce::sendNotificationSync);
 				return;
 			}
 		}
 	}
 
-	// Right-click on value area opens numeric entry popup
 	if (e.mods.isPopupMenu())
 	{
 		if (dualMixBar_.isVisible()
@@ -3554,7 +1791,6 @@ void CABTRAudioProcessorEditor::mouseDown (const juce::MouseEvent& e)
 		}
 	}
 
-	// Window dragging (if applicable)
 	if (e.mods.isMiddleButtonDown() || (e.mods.isLeftButtonDown() && e.mods.isAltDown()))
 	{
 		isDraggingWindow = true;
@@ -3562,4316 +1798,646 @@ void CABTRAudioProcessorEditor::mouseDown (const juce::MouseEvent& e)
 	}
 }
 
-void CABTRAudioProcessorEditor::mouseDoubleClick (const juce::MouseEvent& e)
+void CABTRAudioProcessorEditor::mouseDoubleClick (const juce::MouseEvent&) {}
+void CABTRAudioProcessorEditor::mouseDrag (const juce::MouseEvent&) {}
+
+// ============================================================================
+//  applyCrtState / updateAlignModeUi / setupBar / syncLayoutSpecToMembers
+// ============================================================================
+void CABTRAudioProcessorEditor::applyCrtState (bool enabled)
 {
-	// Double-click on file display label -> reset that loader's IR
-	const auto pos = e.getEventRelativeTo (this).getPosition();
-	juce::Label* displays[] = { &fileDisplayA, &fileDisplayB, &fileDisplayC };
-	for (int i = 0; i < 3; ++i)
-	{
-		if (displays[i]->getBounds().contains (pos))
-		{
-			// Clear convolver and IR buffer
-			CABTRAudioProcessor::IRLoaderState* states[] = {
-				&audioProcessor.stateA, &audioProcessor.stateB, &audioProcessor.stateC };
-			states[i]->convolution.reset();
-			states[i]->impulseResponse.setSize (0, 0);
-			states[i]->currentFilePath.clear();
-			states[i]->needsUpdate.store (false);
-
-			// Clear editor state
-			juce::String* curFiles[] = { &currentFileA, &currentFileB, &currentFileC };
-			*curFiles[i] = juce::String();
-			displays[i]->setText ("No file loaded", juce::dontSendNotification);
-
-			updateLoaderEnabledState (i);
-			legendDirty = true;
-			refreshLegendTextCache();
-			repaint();
-			return;
-		}
-	}
-}
-
-void CABTRAudioProcessorEditor::mouseDrag (const juce::MouseEvent& e)
-{
-	if (isDraggingWindow && e.mods.isLeftButtonDown())
-	{
-		// Window dragging handled by OS in plugin contexts
-	}
-}
-
-//==============================================================================
-//  TR-style label/value system helpers
-//==============================================================================
-
-void CABTRAudioProcessorEditor::setupBar (juce::Slider& s)
-{
-	s.setSliderStyle (juce::Slider::LinearBar);
-	s.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
-	s.setPopupDisplayEnabled (false, false, this);
-	s.setTooltip (juce::String());
-	s.setPopupMenuEnabled (false);
-	s.setColour (juce::Slider::trackColourId, juce::Colours::transparentBlack);
-	s.setColour (juce::Slider::backgroundColourId, juce::Colours::transparentBlack);
-	s.setColour (juce::Slider::thumbColourId, juce::Colours::transparentBlack);
+	// Legacy Graphic FX/CRT is intentionally disabled. I/O FX owns current
+	// visual metering, so old ui_fx_tail state must never attach an ImageEffect.
+	juce::ignoreUnused (enabled);
+	crtEnabled = false;
+	crtEffect.setEnabled (false);
+	crtTime = 0.0f;
+	crtEffect.setTime (0.0f);
+	setComponentEffect (nullptr);
+	stopTimer();
+	startTimerHz (ioFxEnabled ? kMeterTimerHz : kIdleTimerHz);
+	repaint();
 }
 
 void CABTRAudioProcessorEditor::updateAlignModeUi()
 {
-	const bool dryAlign = audioProcessor.isDryAlignModeEnabled();
-	alignButton.setButtonText (dryAlign ? "A+DI" : "ALIGN");
-	alignButton.setTooltip ({});
-	alignButton.repaint();
+	alignButton.setToggleState (audioProcessor.isDryAlignModeEnabled(), juce::dontSendNotification);
 }
 
+void CABTRAudioProcessorEditor::setupBar (juce::Slider& s)
+{
+	TR::setupLoaderBar (s);
+}
+
+void CABTRAudioProcessorEditor::syncLayoutSpecToMembers()
+{
+	visibleLoaderCount_      = layoutSpec_.visibleLoaderCount;
+	firstVisibleLoaderIndex_ = layoutSpec_.firstVisibleLoaderIndex;
+	footerExpanded_          = layoutSpec_.footerExpanded;
+	singleLoaderIoExpanded_  = layoutSpec_.singleLoaderIoExpanded;
+	ioExpandedA_             = layoutSpec_.ioExpandedA;
+	ioExpandedB_             = layoutSpec_.ioExpandedB;
+	ioExpandedC_             = layoutSpec_.ioExpandedC;
+	applyingCompactResize_   = layoutSpec_.applyingCompactResize;
+	cachedHeaderTitleX_      = layoutSpec_.headerTitleX;
+	for (int i = 0; i < 3; ++i)
+	{
+		cachedLoaderTabAreas_[i]       = layoutSpec_.cachedLoaderTabAreas[i];
+		cachedLoaderTabStartIndices_[i] = layoutSpec_.cachedLoaderTabStartIndices[i];
+		columnLeft_[i]                 = layoutSpec_.columnLeft[i];
+		columnRight_[i]                = layoutSpec_.columnRight[i];
+	}
+	cachedLoaderTabCount_    = layoutSpec_.cachedLoaderTabCount;
+	cachedFooterRailArea_    = layoutSpec_.cachedFooterRailArea;
+	cachedFooterPanelArea_   = layoutSpec_.cachedFooterPanelArea;
+	cachedFooterTitleArea_   = layoutSpec_.cachedFooterTitleArea;
+}
+
+// ============================================================================
+//  Compact layout helpers
+// ============================================================================
 int CABTRAudioProcessorEditor::getCompactTargetWidthForLoaderCount (int loaderCount) noexcept
 {
-	const int safeCount = juce::jlimit (kCompactMinVisibleLoaders, kCompactMaxVisibleLoaders, loaderCount);
-	return safeCount * kCompactLoaderColumnWidthPx;
+	return TR::LoaderLayoutEngine::getCompactTargetWidthForLoaderCount (layoutSpec_, loaderCount);
 }
 
 int CABTRAudioProcessorEditor::getMaxVisibleLoaderCountForWidth (int width) noexcept
 {
-	const int oneLoaderW = getCompactTargetWidthForLoaderCount (1);
-	const int twoLoadersW = getCompactTargetWidthForLoaderCount (2);
-	const int threeLoadersW = getCompactTargetWidthForLoaderCount (3);
-	const int twoLoaderThreshold = (oneLoaderW + twoLoadersW) / 2;
-	const int threeLoaderThreshold = (twoLoadersW + threeLoadersW) / 2;
-
-	if (width >= threeLoaderThreshold)
-		return 3;
-	if (width >= twoLoaderThreshold)
-		return 2;
-	return 1;
+	return TR::LoaderLayoutEngine::getMaxVisibleLoaderCountForWidth (layoutSpec_, width);
 }
 
 void CABTRAudioProcessorEditor::clearCompactRailAreas() noexcept
 {
-	cachedLoaderTabCount_ = 0;
-	for (int i = 0; i < 3; ++i)
-	{
-		cachedLoaderTabAreas_[i] = {};
-		cachedLoaderTabStartIndices_[i] = 0;
-	}
-	cachedFooterRailArea_ = {};
-	cachedFooterPanelArea_ = {};
-	cachedFooterTitleArea_ = {};
+	TR::LoaderLayoutEngine::clearCompactRailAreas (layoutSpec_);
+	syncLayoutSpecToMembers();
+}
+
+void CABTRAudioProcessorEditor::syncSingleLoaderIoExpandedState (bool expanded)
+{
+	TR::LoaderLayoutEngine::syncSingleLoaderIoExpandedState (layoutSpec_, expanded,
+		[this] (int idx, bool exp) { audioProcessor.setUiIoExpanded (idx, exp); });
+	syncLayoutSpecToMembers();
 }
 
 void CABTRAudioProcessorEditor::setVisibleLoaderCount (int loaderCount, bool requestResize)
 {
-	const int safeCount = juce::jlimit (kCompactMinVisibleLoaders, kCompactMaxVisibleLoaders, loaderCount);
-	const bool changed = visibleLoaderCount_ != safeCount;
-	visibleLoaderCount_ = safeCount;
-	firstVisibleLoaderIndex_ = juce::jlimit (0,
-	                                         kCompactMaxVisibleLoaders - visibleLoaderCount_,
-	                                         firstVisibleLoaderIndex_);
-
-	if (requestResize)
-	{
-		const int targetW = getCompactTargetWidthForLoaderCount (safeCount);
-		if (getWidth() != targetW || getHeight() != kCompactFixedHeightPx)
-			setSize (targetW, kCompactFixedHeightPx);
-	}
-	else if (changed)
-	{
-		resized();
-	}
-
-	if (changed || requestResize)
-		repaint();
+	TR::LoaderLayoutEngine::setVisibleLoaderCount (layoutSpec_, loaderCount, requestResize,
+		[this] { return getWidth(); },
+		[this] { return getHeight(); },
+		[this] (int w, int h) { applyingCompactResize_ = true; setSize (w, h); applyingCompactResize_ = false; },
+		[this] { resized(); },
+		[this] { repaint(); },
+		[this] (int) { audioProcessor.setUiFirstVisibleLoaderIndex (firstVisibleLoaderIndex_); });
+	syncLayoutSpecToMembers();
 }
 
 void CABTRAudioProcessorEditor::setFirstVisibleLoaderIndex (int loaderIndex)
 {
-	const int maxFirst = kCompactMaxVisibleLoaders - visibleLoaderCount_;
-	const int safeIndex = juce::jlimit (0, juce::jmax (0, maxFirst), loaderIndex);
-	if (firstVisibleLoaderIndex_ == safeIndex)
-		return;
-
-	firstVisibleLoaderIndex_ = safeIndex;
-	audioProcessor.setUiFirstVisibleLoaderIndex (safeIndex);
-	resized();
-	repaint();
+	TR::LoaderLayoutEngine::setFirstVisibleLoaderIndex (layoutSpec_, loaderIndex,
+		[this] { resized(); },
+		[this] { repaint(); },
+		[this] (int idx) { audioProcessor.setUiFirstVisibleLoaderIndex (idx); });
+	syncLayoutSpecToMembers();
 }
 
 void CABTRAudioProcessorEditor::setFooterExpanded (bool shouldBeExpanded)
 {
-	if (footerExpanded_ == shouldBeExpanded)
-		return;
-
-	footerExpanded_ = shouldBeExpanded;
-	resized();
-	repaint();
+	TR::LoaderLayoutEngine::setFooterExpanded (layoutSpec_, shouldBeExpanded,
+		[this] { resized(); },
+		[this] { repaint(); });
+	syncLayoutSpecToMembers();
 }
 
 void CABTRAudioProcessorEditor::hideLoaderSection (int loaderIndex)
 {
-	auto refs = getLoaderRefs (loaderIndex);
+	auto r = getLoaderRefs (loaderIndex);
 
 	juce::Component* components[] = {
-		&refs.enableBtn, &refs.browseBtn, &refs.fileDisp,
-		&refs.hp, &refs.lp, &refs.in, &refs.out, &refs.tilt,
-		&refs.start, &refs.end, &refs.size, &refs.pan, &refs.fred, &refs.pos, &refs.reso,
-		&refs.variation, &refs.delay,
-		&refs.inv, &refs.norm, &refs.rvs, &refs.exp, &refs.expDisp,
-		&refs.chaos, &refs.chaosFilter, &refs.chaosDisp, &refs.chaosFilterDisp,
-		&refs.modeIn, &refs.modeOut, &refs.sumBus, &refs.filterPos,
-		&refs.filterBar, &refs.mix
+		&r.enableBtn, &r.loaderType,
+		&r.hp, &r.lp, &r.in, &r.out, &r.tilt,
+		&r.start, &r.end, &r.size, &r.offset, &r.pan, &r.fred, &r.pos, &r.reso, &r.variation,
+		&r.inv, &r.norm, &r.env, &r.rvs, &r.exp, &r.chaos, &r.chaosFilter,
+		&r.envDisp, &r.chaosDisp, &r.chaosFilterDisp, &r.expDisp,
+		&r.modeIn, &r.modeOut, &r.sumBus, &r.filterPos,
+		&r.filterBar, &r.mix,
+		&r.browseBtn, &r.fileDisp
 	};
-
 	for (auto* component : components)
 	{
 		component->setVisible (false);
 		component->setBounds (0, 0, 0, 0);
 	}
+
+	TR::LoaderClearButton* clearBtns[] = { &irClearButtonA, &irClearButtonB, &irClearButtonC };
+	clearBtns[loaderIndex]->setVisible (false);
+	clearBtns[loaderIndex]->setBounds (0, 0, 0, 0);
 
 	if (loaderIndex >= 0 && loaderIndex < 3)
 	{
 		columnLeft_[loaderIndex] = 0;
 		columnRight_[loaderIndex] = 0;
-		for (int i = 0; i < kNumCachedParams; ++i)
-			cachedValueAreas_[(size_t) (loaderIndex * kNumCachedParams + i)] = {};
 	}
 
-	if (loaderIndex == 0)
-		cachedToggleBarAreaA_ = {};
-	else if (loaderIndex == 1)
-		cachedToggleBarAreaB_ = {};
-	else if (loaderIndex == 2)
-		cachedToggleBarAreaC_ = {};
+	if (loaderIndex == 0)      cachedToggleBarAreaA_ = {};
+	else if (loaderIndex == 1) cachedToggleBarAreaB_ = {};
+	else if (loaderIndex == 2) cachedToggleBarAreaC_ = {};
 }
 
 void CABTRAudioProcessorEditor::hideFooterControls()
 {
-	juce::Component* components[] = {
-		&globalMixSlider, &dualMixBar_, &globalOutputSlider, &limThresholdSlider,
-		&routeCombo, &matchCombo, &mixModeCombo, &limModeCombo, &invPolCombo, &invStrCombo, &trimCombo
-	};
-
-	for (auto* component : components)
-	{
-		component->setVisible (false);
-		component->setBounds (0, 0, 0, 0);
-	}
+	TR::hideFooterControlsShared ({
+		&routeCombo, &alignButton, &matchCombo, &trimCombo,
+		&mixModeCombo, &globalMixSlider, &dualMixBar_,
+		&globalOutputSlider, &limThresholdSlider, &limModeCombo,
+		&invPolCombo, &invStrCombo
+	});
 }
 
+// ============================================================================
+//  layoutIRSection — visible when footer is collapsed
+// ============================================================================
+void CABTRAudioProcessorEditor::layoutIRSection (juce::Rectangle<int> area, int loaderIndex)
+{
+	TR::layoutCabLoaderPanel (area,
+		loaderIndex,
+		getLoaderRefs (loaderIndex),
+		ioExpandedA_ || ioExpandedB_ || ioExpandedC_,
+		[this] (int i) -> TR::LoaderClearButton*
+		{
+			TR::LoaderClearButton* clearBtns[] = { &irClearButtonA, &irClearButtonB, &irClearButtonC };
+			return juce::isPositiveAndBelow (i, 3) ? clearBtns[i] : nullptr;
+		},
+		[this] (int i) { return loaderHasLoadedIR (i); },
+		[this] (int i, juce::Rectangle<int> areaToCache)
+		{
+			if (i == 0)      cachedToggleBarAreaA_ = areaToCache;
+			else if (i == 1) cachedToggleBarAreaB_ = areaToCache;
+			else if (i == 2) cachedToggleBarAreaC_ = areaToCache;
+		});
+}
+
+// ============================================================================
+//  layoutFooterControls
+// ============================================================================
 void CABTRAudioProcessorEditor::layoutFooterControls (juce::Rectangle<int> area)
 {
-	trimCombo.setVisible (false);
-	trimCombo.setBounds (0, 0, 0, 0);
+	TR::layoutCabFooterControls (area,
+	                              cachedFooterPanelArea_,
+	                              cachedFooterTitleArea_,
+	                              routeCombo,
+	                              matchCombo,
+	                              trimCombo,
+	                              mixModeCombo,
+	                              limModeCombo,
+	                              invPolCombo,
+	                              invStrCombo,
+	                              globalMixSlider,
+	                              dualMixBar_,
+	                              globalOutputSlider,
+	                              limThresholdSlider);
+}
 
-	const int contentX = juce::jmax (0, cachedHeaderTitleX_);
-	const int availableW = juce::jmax (1, area.getWidth() - contentX * 2);
-	const int panelW = juce::jmin (kCompactFooterPanelWidthPx, availableW);
-	const int panelX = area.getX() + (area.getWidth() - panelW) / 2;
-	auto panel = area.withX (panelX).withWidth (panelW).reduced (0, 28);
-	cachedFooterPanelArea_ = panel;
-	const int barH = 30;
-	const int comboH = 34;
-	const int labelReserve = 24;
-	const int barGap = 18;
-	const int comboGap = 8;
-	const int sliderW = juce::jmin (260, juce::jmax (180, (int) std::round ((double) panelW * 0.52)));
-	auto fitControlHeight = [] (juce::Rectangle<int> r, int h)
+// ============================================================================
+//  updateLoaderEnabledState
+// ============================================================================
+void CABTRAudioProcessorEditor::updateLoaderEnabledState (int loaderIndex)
+{
+	auto r = getLoaderRefs (loaderIndex);
+	const bool enabled = r.enableBtn.getToggleState();
+	const bool irSelected = r.loaderType.getSelectedId() == 2;
+	const bool irLoaded = !irSelected || loaderHasLoadedIR (loaderIndex);
+	const bool active = enabled && irLoaded;
+
+	r.loaderType.setEnabled (true);
+	r.hp.setEnabled (active); r.lp.setEnabled (active);
+	r.in.setEnabled (active); r.out.setEnabled (active);
+	r.tilt.setEnabled (active); r.start.setEnabled (active); r.end.setEnabled (active);
+	r.size.setEnabled (active); r.offset.setEnabled (active); r.pan.setEnabled (active);
+	r.fred.setEnabled (active); r.pos.setEnabled (active); r.reso.setEnabled (active);
+	r.variation.setEnabled (active);
+	r.inv.setEnabled (active); r.norm.setEnabled (active); r.env.setEnabled (active);
+	r.rvs.setEnabled (active); r.exp.setEnabled (active);
+	r.chaos.setEnabled (active); r.chaosFilter.setEnabled (active);
+	r.modeIn.setEnabled (active); r.modeOut.setEnabled (active);
+	r.sumBus.setEnabled (active); r.filterPos.setEnabled (active);
+	r.mix.setEnabled (active);
+	r.browseBtn.setEnabled (enabled);
+
+	legendDirty = true;
+}
+
+// ============================================================================
+//  loaderHasLoadedIR
+// ============================================================================
+bool CABTRAudioProcessorEditor::loaderHasLoadedIR (int loaderIndex) const
+{
+	switch (loaderIndex)
 	{
-		return r.withSizeKeepingCentre (r.getWidth(), juce::jmin (h, r.getHeight()));
-	};
-
-	auto setMixBarBounds = [&] (juce::Rectangle<int> barArea)
-	{
-		const bool isSendMode = mixModeCombo.getSelectedId() == 2;
-		if (isSendMode)
-		{
-			globalMixSlider.setVisible (false);
-			globalMixSlider.setBounds (0, 0, 0, 0);
-			dualMixBar_.setBounds (barArea);
-			dualMixBar_.setVisible (true);
-		}
-		else
-		{
-			globalMixSlider.setBounds (barArea);
-			globalMixSlider.setVisible (true);
-			dualMixBar_.setBounds (0, 0, 0, 0);
-			dualMixBar_.setVisible (false);
-		}
-	};
-
-	auto placeBar = [&] (juce::Component& component)
-	{
-		auto row = panel.removeFromTop (barH);
-		component.setBounds (fitControlHeight (row.removeFromLeft (sliderW), 28));
-		component.setVisible (true);
-		panel.removeFromTop (barGap);
-	};
-
-	cachedFooterTitleArea_ = panel.removeFromTop (30);
-	panel.removeFromTop (22);
-
-	auto mixRow = panel.removeFromTop (barH);
-	setMixBarBounds (fitControlHeight (mixRow.removeFromLeft (sliderW), 28));
-	panel.removeFromTop (barGap);
-
-	placeBar (globalOutputSlider);
-	placeBar (limThresholdSlider);
-
-	panel.removeFromTop (12);
-
-	juce::ComboBox* combos[] = { &routeCombo, &matchCombo, &mixModeCombo, &limModeCombo, &invPolCombo, &invStrCombo };
-	for (auto* combo : combos)
-	{
-		panel.removeFromTop (labelReserve);
-		combo->setBounds (panel.removeFromTop (comboH));
-		combo->setVisible (true);
-		panel.removeFromTop (comboGap);
+		case 1:  return currentFileB.isNotEmpty();
+		case 2:  return currentFileC.isNotEmpty();
+		default: return currentFileA.isNotEmpty();
 	}
 }
 
+// ============================================================================
+//  Legend text cache methods
+// ============================================================================
 bool CABTRAudioProcessorEditor::refreshLegendTextCache()
 {
-	using namespace TR;
-
-	auto formatDb = [] (float db) -> juce::String {
-		return formatGainFaderDb (db);
-	};
-
-	auto formatPan = [] (float pan01) -> juce::String {
-		const int pct = juce::roundToInt ((pan01 - 0.5f) * 200.0f);
-		if (pct == 0)  return "C";
-		if (pct < 0)   return "L" + juce::String (-pct);
-		return "R" + juce::String (pct);
-	};
-
-	// Labels and format types: 0=freq, 1=dB, 2=ms, 3=percent, 4=pan, 5=tilt(dB), 6=delay(ms)
-	struct ParamFmt { int type; const char* label; const char* shortLabel = nullptr; };
-	const ParamFmt fmts[kNumCachedParams] = {
-		{0,"HP"}, {0,"LP"}, {1,"IN"}, {1,"OUT"}, {5,"TILT"}, {2,"START"}, {2,"END"},
-		{3,"SIZE"}, {4,"PAN"}, {3,"ANGLE"}, {3,"DIST"}, {3,"RESO"}, {3,"VAR"}, {6,"DELAY"}, {3,"MIX"}
-	};
-
 	for (int loader = 0; loader < 3; ++loader)
 	{
 		auto refs = getLoaderRefs (loader);
-		const bool loaderEnabled = refs.enableBtn.getToggleState();
-		const bool loaderReady = loaderEnabled && loaderHasLoadedIR (loader);
-		juce::Slider* loaderSliders[kNumCachedParams] = {
-			&refs.hp, &refs.lp, &refs.in, &refs.out, &refs.tilt,
-			&refs.start, &refs.end, &refs.size, &refs.pan,
-			&refs.fred, &refs.pos, &refs.reso, &refs.variation, &refs.delay, &refs.mix
+
+		struct SliderInfo { BarSlider& slider; juce::String label; std::function<juce::String(double)> fmt; };
+		auto makeCache = [&](SliderInfo info, int& idx) {
+			const double v = info.slider.getValue();
+			const auto txt = info.fmt ? info.fmt (v) : juce::String (v, 2);
+			cachedTexts[loader][idx].full    = info.label + " " + txt;
+			cachedTexts[loader][idx].short_  = txt;
+			cachedTexts[loader][idx].intOnly = info.fmt ? info.fmt ((double) juce::roundToInt (v)) : juce::String (juce::roundToInt (v));
+			++idx;
 		};
 
-		auto setLabelOnly = [] (CachedParamText& text, const char* label)
-		{
-			text.full = label;
-			text.short_ = label;
-			text.intOnly = label;
+		int i = 0;
+
+		auto freqFmt = [](double hz) { return hz < 1000.0 ? juce::String (hz, 1) + "Hz" : juce::String (hz / 1000.0, 2) + "k"; };
+		auto gainFmt = [](double dB) { return formatGainFaderDb ((float) dB); };
+		auto pctFmt  = [](double v)  { return juce::String (juce::roundToInt (v * 100.0)) + "%"; };
+		auto msFmt   = [](double ms) { return formatTimeValue (ms); };
+		auto panFmt  = [](double v) {
+			double percent = v * 100.0;
+			if (std::abs (percent - 50.0) < 1.0) return juce::String ("C");
+			if (percent < 50.0) return juce::String ("L") + juce::String (50.0 - percent, 0);
+			return juce::String ("R") + juce::String (percent - 50.0, 0);
 		};
 
-		for (int p = 0; p < kNumCachedParams; ++p)
-		{
-			auto& ct = cachedTexts[loader][p];
-			const double val = loaderSliders[p]->getValue();
-			const auto& fmt = fmts[p];
-
-			switch (fmt.type)
-			{
-				case 0: // Frequency
-					ct.full    = formatFrequencyValue (val) + " " + fmt.label;
-					ct.short_  = formatFrequencyValue (val);
-					ct.intOnly = formatFrequencyValue (val);
-					break;
-				case 1: // dB
-					ct.full    = formatDb ((float) val) + " " + fmt.label;
-					ct.short_  = formatDb ((float) val);
-					ct.intOnly = formatDb ((float) val);
-					break;
-				case 2: // ms
-					ct.full    = formatTimeValue (val) + " " + fmt.label;
-					ct.short_  = formatTimeValue (val) + " " + fmt.label;
-					ct.intOnly = formatTimeValue (val) + " " + fmt.label;
-					break;
-				case 3: // Percent (value is 0..1 range -> display as %)
-				{
-					const int pct = juce::roundToInt (val * 100.0);
-					ct.full    = juce::String (pct) + "% " + fmt.label;
-					ct.short_  = juce::String (pct) + "% " + fmt.label;
-					ct.intOnly = juce::String (pct) + "%";
-					break;
-				}
-				case 4: // Pan
-					ct.full    = formatPan ((float) val) + " " + fmt.label;
-					ct.short_  = formatPan ((float) val);
-					ct.intOnly = formatPan ((float) val);
-					break;
-				case 5: // dB (Tilt)
-					ct.full    = juce::String (val, 1) + " dB " + fmt.label;
-					ct.short_  = juce::String (val, 1) + " dB";
-					ct.intOnly = juce::String (val, 1) + " dB";
-					break;
-				case 6: // Delay ms (decimal)
-				{
-					const auto shortLabel = fmt.shortLabel != nullptr ? fmt.shortLabel : fmt.label;
-					ct.full    = formatTimeValue (val) + " " + fmt.label;
-					ct.short_  = formatTimeValue (val) + " " + shortLabel;
-					ct.intOnly = formatTimeValue (val) + " " + shortLabel;
-					break;
-				}
-			}
-
-			if (! loaderReady)
-				setLabelOnly (ct, fmt.label);
-		}
+		makeCache ({ refs.hp,   "HP", freqFmt }, i);
+		makeCache ({ refs.lp,   "LP", freqFmt }, i);
+		makeCache ({ refs.in,   "IN", gainFmt }, i);
+		makeCache ({ refs.out,  "OUT", gainFmt }, i);
+		makeCache ({ refs.tilt, "TILT", [](double v) { return juce::String (v, 1) + "dB"; } }, i);
+		makeCache ({ refs.start, "START", msFmt }, i);
+		makeCache ({ refs.end, "END", msFmt }, i);
+		makeCache ({ refs.size, "SIZE", pctFmt }, i);
+		makeCache ({ refs.offset, "OFFS", msFmt }, i);
+		makeCache ({ refs.pan, "PAN", panFmt }, i);
+		makeCache ({ refs.fred, "FRED", pctFmt }, i);
+		makeCache ({ refs.pos, "POS", pctFmt }, i);
+		makeCache ({ refs.reso, "RESO", pctFmt }, i);
+		makeCache ({ refs.variation, "VAR", pctFmt }, i);
+		makeCache ({ refs.mix, "MIX", pctFmt }, i);
 	}
 
-	// Global mix SEND-mode legend
-	if (mixModeCombo.getSelectedId() == 2)
-	{
-		const bool isDry = (dualMixBar_.getLastTouched() != DualMixBarComponent::WET);
-		const float level = isDry ? dualMixBar_.getDryLevel() : dualMixBar_.getWetLevel();
-		const float dB = (level <= 0.0001f) ? -100.0f : 20.0f * std::log10 (level);
-		if (dB <= -100.0f)
-			cachedMixIntOnly = "-INF dB";
-		else if (std::abs (dB) < 0.05f)
-			cachedMixIntOnly = "0.0 dB";
-		else
-			cachedMixIntOnly = juce::String (dB, 1) + " dB";
-	}
-	else
-	{
-		const int pct = juce::roundToInt (globalMixSlider.getValue() * 100.0);
-		cachedMixIntOnly = juce::String (pct) + "%";
-	}
-
-	return false;
+	cachedMixTextFull  = getMixText();
+	cachedMixTextShort = getMixTextShort();
+	cachedMixIntOnly   = getMixTextShort();
+	return true;
 }
 
 juce::String CABTRAudioProcessorEditor::getMixText() const
 {
-	if (mixModeCombo.getSelectedId() == 2)
-	{
-		const bool isDry = (dualMixBar_.getLastTouched() != DualMixBarComponent::WET);
-		const float level = isDry ? dualMixBar_.getDryLevel() : dualMixBar_.getWetLevel();
-		const float dB = (level <= 0.0001f) ? -100.0f : 20.0f * std::log10 (level);
-		if (dB <= -100.0f) return "-INF dB";
-		if (std::abs (dB) < 0.05f) return "0.0 dB";
-		return juce::String (dB, 1) + " dB";
-	}
-	const int pct = juce::roundToInt (globalMixSlider.getValue() * 100.0);
-	return juce::String (pct) + "% MIX";
+	return TR::getLoaderMixText (*this, dualMixBar_, globalMixSlider, mixModeCombo);
 }
 
 juce::String CABTRAudioProcessorEditor::getMixTextShort() const
 {
-	if (mixModeCombo.getSelectedId() == 2)
-	{
-		const bool isDry = (dualMixBar_.getLastTouched() != DualMixBarComponent::WET);
-		const float level = isDry ? dualMixBar_.getDryLevel() : dualMixBar_.getWetLevel();
-		const float dB = (level <= 0.0001f) ? -100.0f : 20.0f * std::log10 (level);
-		if (dB <= -100.0f) return "-INF dB";
-		if (std::abs (dB) < 0.05f) return "0.0 dB";
-		return juce::String (dB, 1) + " dB";
-	}
-	const int pct = juce::roundToInt (globalMixSlider.getValue() * 100.0);
-	return juce::String (pct) + "% MIX";
+	return TR::getLoaderMixTextShort (*this, dualMixBar_, globalMixSlider, mixModeCombo);
 }
 
-juce::Rectangle<int> CABTRAudioProcessorEditor::getValueAreaFor (const juce::Rectangle<int>& barBounds,
-                                                                  int columnRight) const
+juce::Rectangle<int> CABTRAudioProcessorEditor::getValueAreaFor (const juce::Rectangle<int>& barBounds, int columnRight) const
 {
-	constexpr int valuePadPx    = 8;
-	constexpr int valueHeightPx = 24;
-	constexpr int rightMarginPx = 6;
-
-	const int valueX = barBounds.getRight() + valuePadPx;
-	const int maxW   = juce::jmax (0, columnRight - valueX - rightMarginPx);
-	const int y      = barBounds.getCentreY() - (valueHeightPx / 2);
-
-	return { valueX, y, maxW, valueHeightPx };
+	return TR::getLoaderValueAreaFor (barBounds, columnRight, 4, barBounds.getHeight(), 0);
 }
 
 juce::Slider* CABTRAudioProcessorEditor::getSliderForValueAreaPoint (juce::Point<int> p)
 {
-	for (int i = 0; i < 3; ++i)
+	for (int loader = 0; loader < 3; ++loader)
 	{
-		auto r = getLoaderRefs (i);
-		if (! r.enableBtn.getToggleState() || ! loaderHasLoadedIR (i))
-			continue;
+		const int colR = columnRight_[loader];
+		if (colR <= 0) continue;
+		auto refs = getLoaderRefs (loader);
 
-		const int colR = columnRight_[i];
+		juce::Slider* loaderSliders[kNumCachedParams] = {
+			&refs.hp, &refs.lp, &refs.in, &refs.out, &refs.tilt,
+			&refs.start, &refs.end, &refs.size, &refs.offset, &refs.pan, &refs.fred, &refs.pos, &refs.reso, &refs.variation,
+			&refs.mix
+		};
 
-		BarSlider* sliders[] = { &r.hp, &r.lp, &r.in, &r.out, &r.tilt,
-		                         &r.start, &r.end, &r.size, &r.pan,
-		                         &r.fred, &r.pos, &r.reso, &r.variation, &r.delay };
-
-		for (auto* s : sliders)
-			if (getValueAreaFor (s->getBounds(), colR).contains (p))
+		for (auto* s : loaderSliders)
+		{
+			if (s->isVisible() && getValueAreaFor (s->getBounds(), colR).contains (p))
 				return s;
-
-		if (r.mix.isVisible() && getValueAreaFor (r.mix.getBounds(), colR).contains (p))
-			return &r.mix;
+		}
 	}
 
-	if (globalMixSlider.isVisible())
-	{
-		const auto mixBounds = globalMixSlider.getBounds();
-		if ((footerExpanded_ ? makeExpandedFooterValueArea (cachedFooterPanelArea_.getRight(), mixBounds)
-		                     : makeFooterValueArea (mixBounds, kFooterMixValueWidthPx)).contains (p))
-			return &globalMixSlider;
-	}
-
-	if (globalOutputSlider.isVisible())
-	{
-		const auto outBounds = globalOutputSlider.getBounds();
-		if ((footerExpanded_ ? makeExpandedFooterValueArea (cachedFooterPanelArea_.getRight(), outBounds)
-		                     : makeFooterValueArea (outBounds, kFooterDbValueWidthPx)).contains (p))
-			return &globalOutputSlider;
-	}
-
-	if (limThresholdSlider.isVisible())
-	{
-		const auto limBounds = limThresholdSlider.getBounds();
-		if ((footerExpanded_ ? makeExpandedFooterValueArea (cachedFooterPanelArea_.getRight(), limBounds)
-		                     : makeFooterValueArea (limBounds, kFooterDbValueWidthPx)).contains (p))
-			return &limThresholdSlider;
-	}
+	if (globalOutputSlider.isVisible() && makeFooterValueArea (globalOutputSlider.getBounds(), kFooterDbValueWidthPx).contains (p))
+		return &globalOutputSlider;
+	if (limThresholdSlider.isVisible() && makeFooterValueArea (limThresholdSlider.getBounds(), kFooterDbValueWidthPx).contains (p))
+		return &limThresholdSlider;
 
 	return nullptr;
 }
 
 juce::Rectangle<int> CABTRAudioProcessorEditor::getInfoIconArea() const
 {
-	constexpr int size = 32;
-	constexpr int margin = 10;
-	const int x = getWidth() - size - margin;
-	const int y = margin;
-	return { x, y, size, size };
+	return TR::getLoaderInfoIconArea (getWidth(), 28, 14);
 }
 
 void CABTRAudioProcessorEditor::updateInfoIconCache()
 {
-	const auto iconArea = getInfoIconArea();
-	const auto iconF = iconArea.toFloat();
-	const auto center = iconF.getCentre();
-	const float toothTipR = (float) iconArea.getWidth() * 0.47f;
-	const float toothRootR = toothTipR * 0.78f;
-	const float holeR = toothTipR * 0.40f;
-	constexpr int teeth = 8;
-
-	cachedInfoGearPath.clear();
-	for (int i = 0; i < teeth * 2; ++i)
-	{
-		const float a = -juce::MathConstants<float>::halfPi
-		              + (juce::MathConstants<float>::pi * (float) i / (float) teeth);
-		const float r = (i % 2 == 0) ? toothTipR : toothRootR;
-		const float x = center.x + std::cos (a) * r;
-		const float y = center.y + std::sin (a) * r;
-
-		if (i == 0)
-			cachedInfoGearPath.startNewSubPath (x, y);
-		else
-			cachedInfoGearPath.lineTo (x, y);
-	}
-	cachedInfoGearPath.closeSubPath();
-	cachedInfoGearHole = { center.x - holeR, center.y - holeR, holeR * 2.0f, holeR * 2.0f };
+	TR::updateLoaderInfoIconCache (cachedInfoGearPath, cachedInfoGearHole, getWidth(), 28, 14);
 }
 
 juce::Rectangle<int> CABTRAudioProcessorEditor::getExportIconArea() const
 {
-	constexpr int size = 24;
-	constexpr int y = 16;
-	return { cachedHeaderTitleX_ + 118, y, size, size };
+	return TR::getLoaderExportIconArea (getWidth(), 28, 14);
 }
 
 void CABTRAudioProcessorEditor::updateExportIconCache()
 {
-	const auto area = getExportIconArea().toFloat();
-	cachedExportIconPath.clear();
-
-	const float cx = area.getCentreX();
-	const float top = area.getY();
-	const float w = area.getWidth();
-	const float h = area.getHeight();
-
-	// Downward arrow: shaft + triangular head
-	const float shaftW = w * 0.12f;
-	const float shaftTop = top + h * 0.08f;
-	const float shaftBot = top + h * 0.46f;
-	const float arrowW = w * 0.34f;
-	const float arrowTip = top + h * 0.70f;
-
-	cachedExportIconPath.startNewSubPath (cx - shaftW, shaftTop);
-	cachedExportIconPath.lineTo (cx + shaftW, shaftTop);
-	cachedExportIconPath.lineTo (cx + shaftW, shaftBot);
-	cachedExportIconPath.lineTo (cx + arrowW, shaftBot);
-	cachedExportIconPath.lineTo (cx, arrowTip);
-	cachedExportIconPath.lineTo (cx - arrowW, shaftBot);
-	cachedExportIconPath.lineTo (cx - shaftW, shaftBot);
-	cachedExportIconPath.closeSubPath();
-
-	// Bottom tray
-	const float barY = top + h * 0.80f;
-	const float barH = h * 0.10f;
-	const float barW = w * 0.72f;
-	cachedExportIconPath.addRectangle (cx - barW / 2.0f, barY, barW, barH);
+	TR::updateLoaderExportIconCache (cachedExportIconPath, getWidth(), 28, 14);
 }
 
-//==============================================================================
+// ============================================================================
+//  setPromptOverlayActive
+// ============================================================================
 void CABTRAudioProcessorEditor::setPromptOverlayActive (bool shouldBeActive)
 {
-	if (promptOverlayActive == shouldBeActive)
-		return;
-
-	promptOverlayActive = shouldBeActive;
-
-	promptOverlay.setBounds (getLocalBounds());
-	promptOverlay.setVisible (shouldBeActive);
-	if (shouldBeActive)
-		promptOverlay.toFront (false);
-
-	// promptOverlay intercepts mouse input while the modal prompt is open. Do not disable
-	// the underlying controls here, otherwise overlay dimming stacks with disabled alpha.
-	if (! shouldBeActive)
-	{
-		updateLoaderEnabledState (0);
-		updateLoaderEnabledState (1);
-		updateLoaderEnabledState (2);
-	}
-
-	repaint();
-
-	if (promptOverlayActive)
-		promptOverlay.toFront (false);
-
-	TR::anchorEditorOwnedPromptWindows (*this, lnf);
+	TR::setLoaderPromptOverlayActive (*this, promptOverlay, promptOverlayActive, shouldBeActive, lnf, [] {});
 }
 
-void CABTRAudioProcessorEditor::moved()
-{
-	if (promptOverlayActive)
-		promptOverlay.toFront (false);
-
-	TR::anchorEditorOwnedPromptWindows (*this, lnf);
-}
-
-void CABTRAudioProcessorEditor::parentHierarchyChanged()
-{
-	if (promptOverlayActive)
-		promptOverlay.toFront (false);
-}
-
-//==============================================================================
-//  Prompts
-//==============================================================================
+// ============================================================================
+//  Popup methods
+// ============================================================================
 void CABTRAudioProcessorEditor::openNumericEntryPopupForSlider (juce::Slider& s)
 {
-	using namespace TR;
-	lnf.setScheme (activeScheme);
-	const auto scheme = activeScheme;
+	juce::ignoreUnused (s);
+}
 
-	// Suffix determination via slider type
-	juce::String suffix;
-	juce::String suffixShort;
-	auto* bar = dynamic_cast<BarSlider*> (&s);
-	const auto stype = bar ? bar->getType() : BarSlider::Type::Unknown;
+void CABTRAudioProcessorEditor::openFileExplorer (int loaderIndex)
+{
+	auto chooser = std::make_unique<juce::FileChooser> ("Load IR file",
+		getCanonicalBrowserPath (loaderIndex == 1 ? currentFolderB : (loaderIndex == 2 ? currentFolderC : currentFolderA)).isNotEmpty()
+			? (loaderIndex == 1 ? currentFolderB : (loaderIndex == 2 ? currentFolderC : currentFolderA))
+			: juce::File::getSpecialLocation (juce::File::userHomeDirectory),
+		"*.wav;*.aif;*.aiff;*.flac;*.mp3;*.ogg;*.ir");
 
-	const bool isHp    = (stype == BarSlider::Type::HpFreq);
-	const bool isLp    = (stype == BarSlider::Type::LpFreq);
-	const bool isHpLp  = (isHp || isLp);
-	const bool isIn    = (stype == BarSlider::Type::Input);
-	const bool isOut   = (stype == BarSlider::Type::Output || stype == BarSlider::Type::GlobalOutput);
-	const bool isLimThresh = (stype == BarSlider::Type::LimThreshold);
-	const bool isTilt  = (stype == BarSlider::Type::Tilt);
-	const bool isStart = (stype == BarSlider::Type::Start);
-	const bool isEnd   = (stype == BarSlider::Type::End);
-	const bool isSize  = (stype == BarSlider::Type::Size);
-	const bool isDelay = (stype == BarSlider::Type::Delay);
-	const bool isPan   = (stype == BarSlider::Type::Pan);
-	const bool isFred  = (stype == BarSlider::Type::Fred);
-	const bool isPos   = (stype == BarSlider::Type::Pos);
-	const bool isReso  = (stype == BarSlider::Type::Reso);
-	const bool isVariation = (stype == BarSlider::Type::Variation);
-	const bool isMix   = (stype == BarSlider::Type::Mix || stype == BarSlider::Type::GlobalMix);
+	irFileChooser = std::move (chooser);
 
-	if (isHp)               { suffix = " Hz HP";       suffixShort = " Hz HP"; }
-	else if (isLp)          { suffix = " Hz LP";       suffixShort = " Hz LP"; }
-	else if (isIn)          { suffix = " dB INPUT";    suffixShort = " dB IN"; }
-	else if (isOut)         { suffix = " dB OUTPUT";   suffixShort = " dB OUT"; }
-	else if (isLimThresh)   { suffix = " dB LIM";      suffixShort = " dB LIM"; }
-	else if (isTilt)        { suffix = " dB TILT";     suffixShort = " dB TILT"; }
-	else if (isStart)       { suffix = "ms";          suffixShort = "ms"; }
-	else if (isEnd)         { suffix = "ms";          suffixShort = "ms"; }
-	else if (isSize)        { suffix = " % SIZE";      suffixShort = " % SIZE"; }
-	else if (isDelay)       { suffix = "ms";          suffixShort = "ms"; }
-	else if (isPan)         { suffix = " % PAN";       suffixShort = " % PAN"; }
-	else if (isFred)        { suffix = " % ANGLE";    suffixShort = " % ANGLE"; }
-	else if (isPos)         { suffix = " % DIST";     suffixShort = " % DIST"; }
-	else if (isReso)        { suffix = " % RESO";     suffixShort = " % RESO"; }
-	else if (isVariation)   { suffix = " % VAR";      suffixShort = " % VAR"; }
-	else if (isMix)         { suffix = " % MIX";       suffixShort = " % MIX"; }
-
-	const juce::String suffixText      = suffix.trimStart();
-	const juce::String suffixTextShort = suffixShort.trimStart();
-
-	auto* aw = new juce::AlertWindow ("", "", juce::AlertWindow::NoIcon);
-	aw->setLookAndFeel (&lnf);
-
-	// Initial display value
-	juce::String currentDisplay;
-	if (isHpLp)
-		currentDisplay = juce::String (s.getValue(), 2);
-	else if (isIn || isOut || isLimThresh)
-		currentDisplay = juce::String (s.getValue(), 1);
-	else if (isTilt)
-		currentDisplay = juce::String (s.getValue(), 1);
-	else if (isStart || isEnd || isDelay)
-		currentDisplay = juce::String (s.getValue(), 3);
-	else if (isSize)
-		currentDisplay = juce::String (juce::jlimit (25.0, 400.0, s.getValue() * 100.0), 2);
-	else if (isPan)
-		currentDisplay = juce::String (juce::jlimit (0.0, 100.0, s.getValue() * 100.0), 2);
-	else if (isReso)
-		currentDisplay = juce::String (juce::jlimit (0.0, 200.0, s.getValue() * 100.0), 2);
-	else if (isFred || isPos || isVariation || isMix)
-		currentDisplay = juce::String (juce::jlimit (0.0, 100.0, s.getValue() * 100.0), 2);
-	else
-		currentDisplay = s.getTextFromValue (s.getValue());
-
-	aw->addTextEditor ("val", currentDisplay, juce::String());
-
-	juce::Label* suffixLabel = nullptr;
-	juce::Rectangle<int> editorBaseBounds;
-	std::function<void()> layoutValueAndSuffix;
-
-	if (auto* te = aw->getTextEditor ("val"))
-	{
-		const auto& f = kBoldFont40();
-		te->setFont (f);
-		te->applyFontToAllText (f);
-
-		auto r = te->getBounds();
-		r.setHeight ((int) (f.getHeight() * kPromptEditorHeightScale) + kPromptEditorHeightPadPx);
-		r.setY (juce::jmax (kPromptEditorMinTopPx, r.getY() - kPromptEditorRaiseYPx));
-		editorBaseBounds = r;
-
-		suffixLabel = new juce::Label ("suffix", suffixText);
-		suffixLabel->setComponentID (kPromptSuffixLabelId);
-		suffixLabel->setJustificationType (juce::Justification::centredLeft);
-		applyLabelTextColour (*suffixLabel, scheme.text);
-		suffixLabel->setBorderSize (juce::BorderSize<int> (0));
-		suffixLabel->setFont (f);
-		aw->addAndMakeVisible (suffixLabel);
-
-		// Worst-case widths for layout stability
-		juce::String worstCaseText;
-		if (isHpLp)              worstCaseText = "20000.00";
-		else if (isIn)           worstCaseText = "-144.0";
-		else if (isOut)          worstCaseText = "-144.0";
-		else if (isLimThresh)    worstCaseText = "-36.0";
-		else if (isTilt)         worstCaseText = "-6.0";
-		else if (isStart||isEnd) worstCaseText = "10000.000";
-		else if (isSize)         worstCaseText = "400.00";
-		else if (isDelay)        worstCaseText = "1000.000";
-		else if (isPan)          worstCaseText = "100.00";
-		else if (isFred||isPos)  worstCaseText = "100.00";
-		else if (isVariation)    worstCaseText = "100.00";
-		else if (isReso)         worstCaseText = "200.00";
-		else if (isMix)          worstCaseText = "100.00";
-		else                     worstCaseText = "999.99";
-
-		const int maxInputTextW = juce::jmax (1, stringWidth (f, worstCaseText));
-
-		layoutValueAndSuffix = [aw, te, suffixLabel, editorBaseBounds,
-		                        suffixText, suffixTextShort, maxInputTextW]()
+	irFileChooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+		[this, loaderIndex] (const juce::FileChooser& fc)
 		{
-			const int contentPad = kPromptInlineContentPadPx;
-			const int contentLeft = contentPad;
-			const int contentRight = (aw != nullptr) ? (aw->getWidth() - contentPad) : editorBaseBounds.getRight();
-			const int availableW = contentRight - contentLeft;
-			const int contentCenter = (contentLeft + contentRight) / 2;
-
-			const int fullLabelW = stringWidth (suffixLabel->getFont(), suffixText) + 2;
-			const bool stickPercentFull = suffixText.containsChar ('%');
-			const int spaceWFull = stickPercentFull ? 0 : juce::jmax (2, stringWidth (suffixLabel->getFont(), " "));
-			const int worstCaseFullW = maxInputTextW + spaceWFull + fullLabelW;
-
-			const bool useShort = (worstCaseFullW > availableW) && suffixTextShort != suffixText;
-			const juce::String& activeSuffix = useShort ? suffixTextShort : suffixText;
-			suffixLabel->setText (activeSuffix, juce::dontSendNotification);
-
-			const auto txt = te->getText();
-			const int textW = juce::jmax (1, stringWidth (te->getFont(), txt));
-			int labelW = stringWidth (suffixLabel->getFont(), activeSuffix) + 2;
-
-			const bool stickPercent = activeSuffix.containsChar ('%');
-			const int spaceW = stickPercent ? 0 : juce::jmax (2, stringWidth (te->getFont(), " "));
-			const int minGapPx = juce::jmax (1, spaceW);
-
-			constexpr int kEditorTextPadPx = 12;
-			constexpr int kMinEditorWidthPx = 24;
-			const int editorW = juce::jlimit (kMinEditorWidthPx,
-			                                  editorBaseBounds.getWidth(),
-			                                  textW + kEditorTextPadPx * 2);
-			auto er = te->getBounds();
-			er.setWidth (editorW);
-
-			const int combinedW = textW + minGapPx + labelW;
-			int blockLeft = contentCenter - combinedW / 2;
-			blockLeft = juce::jlimit (contentLeft,
-			                          juce::jmax (contentLeft, contentRight - combinedW),
-			                          blockLeft);
-
-			int teX = blockLeft - (editorW - textW) / 2;
-			teX = juce::jlimit (contentLeft,
-			                    juce::jmax (contentLeft, contentRight - editorW), teX);
-			er.setX (teX);
-			te->setBounds (er);
-
-			const int textLeftActual = er.getX() + (er.getWidth() - textW) / 2;
-			int labelX = textLeftActual + textW + minGapPx;
-			labelX = juce::jlimit (contentLeft,
-			                       juce::jmax (contentLeft, contentRight - labelW), labelX);
-			suffixLabel->setBounds (labelX, er.getY(), labelW, juce::jmax (1, er.getHeight()));
-		};
-
-		te->setBounds (editorBaseBounds);
-		int labelW0 = stringWidth (suffixLabel->getFont(), suffixText) + 2;
-		suffixLabel->setBounds (r.getRight() + 2, r.getY() + 1, labelW0, juce::jmax (1, r.getHeight() - 2));
-
-		if (layoutValueAndSuffix)
-			layoutValueAndSuffix();
-
-		// Per-slider input constraints
-		double minVal = 0.0, maxVal = 1.0;
-		int maxLen = 0, maxDecs = 4;
-
-		if (isHpLp)
-		{
-			minVal = 20.0;   maxVal = 20000.0;
-			maxDecs = 2;     maxLen = 8;     // "20000.00"
-		}
-		else if (isIn)
-		{
-			minVal = CABTRAudioProcessor::kGainFloorDb;
-			maxVal = CABTRAudioProcessor::kGainMaxDb;
-			maxDecs = 1;     maxLen = 6;     // "-144.0"
-		}
-		else if (isOut)
-		{
-			minVal = CABTRAudioProcessor::kGainFloorDb;
-			maxVal = CABTRAudioProcessor::kGainMaxDb;
-			maxDecs = 1;     maxLen = 6;     // "-144.0"
-		}
-		else if (isLimThresh)
-		{
-			minVal = CABTRAudioProcessor::kLimThresholdMin;
-			maxVal = CABTRAudioProcessor::kLimThresholdMax;
-			maxDecs = 1;     maxLen = 5;     // "-36.0"
-		}
-		else if (isTilt)
-		{
-			minVal = -6.0;   maxVal = 6.0;
-			maxDecs = 1;     maxLen = 4;     // "-6.0"
-		}
-		else if (isStart || isEnd)
-		{
-			minVal = 0.0;    maxVal = 10000.0;
-			maxDecs = 3;     maxLen = 9;     // "10000.000"
-		}
-		else if (isSize)
-		{
-			minVal = 25.0;   maxVal = 400.0;
-			maxDecs = 2;     maxLen = 6;     // "400.00"
-		}
-		else if (isDelay)
-		{
-			minVal = 0.0;    maxVal = 1000.0;
-			maxDecs = 3;     maxLen = 8;     // "1000.000"
-		}
-		else if (isPan)
-		{
-			minVal = 0.0;    maxVal = 100.0;
-			maxDecs = 2;     maxLen = 6;     // "100.00"
-		}
-		else if (isFred || isPos || isVariation || isMix)
-		{
-			minVal = 0.0;    maxVal = 100.0;
-			maxDecs = 2;     maxLen = 6;     // "100.00"
-		}
-		else if (isReso)
-		{
-			minVal = 0.0;    maxVal = 200.0;
-			maxDecs = 2;     maxLen = 6;     // "200.00"
-		}
-
-		te->setInputFilter (new NumericInputFilter (minVal, maxVal, maxLen, maxDecs), true);
-
-		const int localMaxDecs = maxDecs;
-		te->onTextChange = [te, layoutValueAndSuffix, localMaxDecs]() mutable
-		{
-			auto txt = te->getText();
-			int dot = txt.indexOfChar ('.');
-			if (dot >= 0)
+			auto result = fc.getResult();
+			if (result.existsAsFile())
 			{
-				int decimals = txt.length() - dot - 1;
-				if (decimals > localMaxDecs)
-					te->setText (txt.substring (0, dot + 1 + localMaxDecs), juce::dontSendNotification);
+				loadIRFile (result.getFullPathName(), loaderIndex);
+				if (loaderIndex == 0) currentFolderA = result.getParentDirectory();
+				else if (loaderIndex == 1) currentFolderB = result.getParentDirectory();
+				else currentFolderC = result.getParentDirectory();
+				updateFileDisplayLabels (currentFileA, currentFileB, currentFileC);
 			}
-			if (layoutValueAndSuffix)
-				layoutValueAndSuffix();
-		};
-	}
-
-	aw->addButton ("OK", 1, juce::KeyPress (juce::KeyPress::returnKey));
-	aw->addButton ("CANCEL", 0, juce::KeyPress (juce::KeyPress::escapeKey));
-	aw->setEscapeKeyCancels (true);
-	applyPromptShellSize (*aw);
-	layoutAlertWindowButtons (*aw);
-
-	const juce::Font& kPromptFont = kBoldFont40();
-
-	preparePromptTextEditor (*aw, "val", scheme.bg, scheme.text, scheme.fg, kPromptFont, false);
-
-	if (suffixLabel != nullptr && ! editorBaseBounds.isEmpty())
-	{
-		if (auto* te = aw->getTextEditor ("val"))
-			suffixLabel->setFont (te->getFont());
-		if (layoutValueAndSuffix)
-			layoutValueAndSuffix();
-	}
-
-	styleAlertButtons (*aw, lnf);
-
-	juce::Component::SafePointer<CABTRAudioProcessorEditor> safeThis (this);
-	juce::Slider* sliderPtr = &s;
-
-	setPromptOverlayActive (true);
-
-	if (safeThis != nullptr)
-	{
-		fitAlertWindowToEditor (*aw, safeThis.getComponent(), [layoutValueAndSuffix, scheme, &kPromptFont] (juce::AlertWindow& a)
-		{
-			if (layoutValueAndSuffix)
-				layoutValueAndSuffix();
-			layoutAlertWindowButtons (a);
-			preparePromptTextEditor (a, "val", scheme.bg, scheme.text, scheme.fg, kPromptFont, false);
 		});
+}
 
-		embedAlertWindowInOverlay (safeThis.getComponent(), aw);
+void CABTRAudioProcessorEditor::browseToParentFolder (int loaderIndex)
+{
+	juce::File& folder = loaderIndex == 1 ? currentFolderB : (loaderIndex == 2 ? currentFolderC : currentFolderA);
+	auto parent = getNavigableParentFolder (folder);
+	if (parent != juce::File())
+	{
+		folder = parent;
+		openFileExplorer (loaderIndex);
+	}
+}
+
+void CABTRAudioProcessorEditor::loadIRFile (const juce::String& path, int loaderIndex)
+{
+	if (loaderIndex == 0) currentFileA = path;
+	else if (loaderIndex == 1) currentFileB = path;
+	else  currentFileC = path;
+
+	if (path.isNotEmpty())
+	{
+		audioProcessor.loadImpulseResponse (
+			loaderIndex == 1 ? audioProcessor.stateB
+		                     : (loaderIndex == 2 ? audioProcessor.stateC : audioProcessor.stateA),
+			path);
 	}
 	else
 	{
-		aw->centreAroundComponent (this, aw->getWidth(), aw->getHeight());
-		bringPromptWindowToFront (*aw);
-		aw->repaint();
+		audioProcessor.clearImpulseResponse (
+			loaderIndex == 1 ? audioProcessor.stateB
+		                     : (loaderIndex == 2 ? audioProcessor.stateC : audioProcessor.stateA));
 	}
-
-	// Final styling pass
-	{
-		preparePromptTextEditor (*aw, "val", scheme.bg, scheme.text, scheme.fg, kPromptFont, false);
-		if (auto* suffixLbl = dynamic_cast<juce::Label*> (aw->findChildWithID (kPromptSuffixLabelId)))
-		{
-			if (auto* te = aw->getTextEditor ("val"))
-				suffixLbl->setFont (te->getFont());
-		}
-		if (layoutValueAndSuffix)
-			layoutValueAndSuffix();
-
-		juce::Component::SafePointer<juce::AlertWindow> safeAw (aw);
-		juce::MessageManager::callAsync ([safeAw]()
-		{
-			if (safeAw == nullptr) return;
-			bringPromptWindowToFront (*safeAw);
-			safeAw->repaint();
-		});
-	}
-
-	aw->enterModalState (true,
-		juce::ModalCallbackFunction::create ([safeThis, sliderPtr, aw] (int result) mutable
-		{
-			std::unique_ptr<juce::AlertWindow> killer (aw);
-
-			if (safeThis != nullptr)
-				safeThis->setPromptOverlayActive (false);
-
-			if (safeThis == nullptr || sliderPtr == nullptr)
-				return;
-
-			if (result != 1)
-				return;
-
-			const auto txt = aw->getTextEditorContents ("val").trim();
-			auto normalised = txt.replaceCharacter (',', '.');
-
-			juce::String t = normalised.trimStart();
-			while (t.startsWithChar ('+'))
-				t = t.substring (1).trimStart();
-			const juce::String numericToken = t.initialSectionContainingOnly ("0123456789.,-");
-
-			auto* barPtr = dynamic_cast<BarSlider*> (sliderPtr);
-			const auto st = barPtr ? barPtr->getType() : BarSlider::Type::Unknown;
-			const bool isGainFader = (st == BarSlider::Type::Input ||
-			                          st == BarSlider::Type::Output ||
-			                          st == BarSlider::Type::GlobalOutput);
-			double v = (isGainFader && t.containsIgnoreCase ("inf"))
-				? (double) CABTRAudioProcessor::kGainFloorDb
-				: numericToken.getDoubleValue();
-
-			// Percent-based sliders: user typed 0-100/200, slider stores 0-1/2
-			const bool needsPercentConvert = (st == BarSlider::Type::Size || st == BarSlider::Type::Pan ||
-			                                  st == BarSlider::Type::Fred  || st == BarSlider::Type::Pos  ||
-			                                  st == BarSlider::Type::Reso  || st == BarSlider::Type::Variation ||
-			                                  st == BarSlider::Type::Mix  ||
-			                                  st == BarSlider::Type::GlobalMix);
-
-			if (needsPercentConvert)
-				v *= 0.01;
-
-			const auto range = sliderPtr->getRange();
-			double clamped = juce::jlimit (range.getStart(), range.getEnd(), v);
-
-			sliderPtr->setValue (clamped, juce::sendNotificationSync);
-		}));
-}
-
-//==============================================================================
-//  MIX SEND prompt (DRY + WET levels)
-//==============================================================================
-void CABTRAudioProcessorEditor::openMixSendPrompt()
-{
-	using namespace TR;
-	lnf.setScheme (activeScheme);
-	const auto scheme = activeScheme;
-
-	auto& proc = audioProcessor;
-	const float curDry = proc.getValueTreeState().getRawParameterValue (CABTRAudioProcessor::kParamDryLevel)->load();
-	const float curWet = proc.getValueTreeState().getRawParameterValue (CABTRAudioProcessor::kParamWetLevel)->load();
-
-	auto* aw = new juce::AlertWindow ("", "", juce::AlertWindow::NoIcon);
-	aw->setLookAndFeel (&lnf);
-
-	// Inline PromptBar (horizontal fill bar with draggable value)
-	struct PromptBar : public juce::Component
-	{
-		TRScheme colours;
-		float  value01   = 1.0f;
-		float  default01 = 1.0f;
-		std::function<void (float)> onValueChanged;
-
-		PromptBar (const TRScheme& s, float initial, float def)
-			: colours (s), value01 (initial), default01 (def) {}
-
-		void paint (juce::Graphics& g) override
-		{
-			const auto r = getLocalBounds().toFloat();
-			g.setColour (colours.outline);
-			g.drawRect (r, 4.0f);
-			const float pad = 7.0f;
-			auto inner = r.reduced (pad);
-			g.setColour (colours.bg);
-			g.fillRect (inner);
-			const float fillW = juce::jlimit (0.0f, inner.getWidth(), inner.getWidth() * value01);
-			g.setColour (colours.fg);
-			g.fillRect (inner.withWidth (fillW));
-		}
-
-		void mouseDown (const juce::MouseEvent& e) override { updateFromMouse (e); }
-		void mouseDrag (const juce::MouseEvent& e) override { updateFromMouse (e); }
-		void mouseDoubleClick (const juce::MouseEvent&) override { setValue (default01); }
-
-		void setValue (float v)
-		{
-			value01 = juce::jlimit (0.0f, 1.0f, v);
-			repaint();
-			if (onValueChanged)
-				onValueChanged (value01);
-		}
-
-	private:
-		void updateFromMouse (const juce::MouseEvent& e)
-		{
-			const float pad = 7.0f;
-			const float innerW = (float) getWidth() - pad * 2.0f;
-			setValue (innerW > 0.0f ? ((float) e.x - pad) / innerW : 0.0f);
-		}
-	};
-
-	// dB helpers
-	auto linearToDb = [] (float g) -> float
-	{
-		return (g <= 0.0001f) ? -100.0f : 20.0f * std::log10 (g);
-	};
-	auto dbToLinear = [] (float dB) -> float
-	{
-		return (dB <= -100.0f) ? 0.0f : std::pow (10.0f, dB / 20.0f);
-	};
-	auto dbString = [&linearToDb] (float g) -> juce::String
-	{
-		const float dB = linearToDb (g);
-		if (dB <= -100.0f) return "-INF";
-		if (std::abs (dB) < 0.05f) return "0.0";
-		return juce::String (dB, 1);
-	};
-
-	// DRY section
-	aw->addTextEditor ("dryLevel", dbString (curDry), juce::String());
-	auto* dryBar = new PromptBar (scheme, curDry, CABTRAudioProcessor::kDryLevelDefault);
-	aw->addAndMakeVisible (dryBar);
-
-	// WET section
-	aw->addTextEditor ("wetLevel", dbString (curWet), juce::String());
-	auto* wetBar = new PromptBar (scheme, curWet, CABTRAudioProcessor::kWetLevelDefault);
-	aw->addAndMakeVisible (wetBar);
-
-	// Shared sync flag
-	auto syncing  = std::make_shared<bool> (false);
-	auto layoutFn = std::make_shared<std::function<void()>> ([] {});
-
-	// Real-time parameter setter
-	juce::Component::SafePointer<CABTRAudioProcessorEditor> safeThis (this);
-
-	auto pushParams = [safeThis, aw, dbToLinear] ()
-	{
-		if (safeThis == nullptr) return;
-		auto& p = safeThis->audioProcessor;
-		auto setP = [&p] (const char* id, float plain)
-		{
-			if (auto* param = p.getValueTreeState().getParameter (id))
-				param->setValueNotifyingHost (param->convertTo0to1 (plain));
-		};
-
-		auto* dryTe = aw->getTextEditor ("dryLevel");
-		auto* wetTe = aw->getTextEditor ("wetLevel");
-		const float dryLin = dryTe ? juce::jlimit (0.0f, 1.0f, dbToLinear (dryTe->getText().getFloatValue())) : 1.0f;
-		const float wetLin = wetTe ? juce::jlimit (0.0f, 1.0f, dbToLinear (wetTe->getText().getFloatValue())) : 1.0f;
-		setP (CABTRAudioProcessor::kParamDryLevel, dryLin);
-		setP (CABTRAudioProcessor::kParamWetLevel, wetLin);
-
-		safeThis->dualMixBar_.updateFromProcessor();
-	};
-
-	// Wire bar -> text sync
-	auto barToText = [aw, syncing, pushParams, dbString] (const char* editorId, float v01)
-	{
-		if (*syncing) return;
-		*syncing = true;
-		if (auto* te = aw->getTextEditor (editorId))
-		{
-			te->setText (dbString (v01), juce::sendNotification);
-			te->selectAll();
-		}
-		*syncing = false;
-		pushParams();
-	};
-
-	dryBar->onValueChanged = [barToText] (float v) { barToText ("dryLevel", v); };
-	wetBar->onValueChanged = [barToText] (float v) { barToText ("wetLevel", v); };
-
-	// Wire text -> bar sync
-	auto textToBar = [syncing, pushParams, dbToLinear] (juce::TextEditor* te, PromptBar* bar)
-	{
-		if (*syncing || te == nullptr || bar == nullptr) return;
-		*syncing = true;
-		const float dB  = te->getText().getFloatValue();
-		const float lin = juce::jlimit (0.0f, 1.0f, dbToLinear (dB));
-		bar->value01 = lin;
-		bar->repaint();
-		*syncing = false;
-		pushParams();
-	};
-
-	auto* dryTe = aw->getTextEditor ("dryLevel");
-	auto* wetTe = aw->getTextEditor ("wetLevel");
-
-	if (dryTe != nullptr)
-		dryTe->onTextChange = [syncing, textToBar, dryTe, dryBar, layoutFn] () { textToBar (dryTe, dryBar); if (*layoutFn) (*layoutFn)(); };
-	if (wetTe != nullptr)
-		wetTe->onTextChange = [syncing, textToBar, wetTe, wetBar, layoutFn] () { textToBar (wetTe, wetBar); if (*layoutFn) (*layoutFn)(); };
-
-	// Buttons
-	aw->addButton ("OK",     1, juce::KeyPress (juce::KeyPress::returnKey));
-	aw->addButton ("CANCEL", 0, juce::KeyPress (juce::KeyPress::escapeKey));
-
-	applyPromptShellSize (*aw);
-	layoutAlertWindowButtons (*aw);
-
-	const int margin = kPromptInnerMargin;
-	const juce::Font promptFont (juce::FontOptions (34.0f).withStyle ("Bold"));
-
-	// Create persistent labels
-	auto* dryNameLabel = new juce::Label ("", "DRY");
-	dryNameLabel->setJustificationType (juce::Justification::centredLeft);
-	dryNameLabel->setColour (juce::Label::textColourId, scheme.text);
-	dryNameLabel->setBorderSize (juce::BorderSize<int> (0));
-	dryNameLabel->setFont (promptFont);
-	aw->addAndMakeVisible (dryNameLabel);
-
-	auto* wetNameLabel = new juce::Label ("", "WET");
-	wetNameLabel->setJustificationType (juce::Justification::centredLeft);
-	wetNameLabel->setColour (juce::Label::textColourId, scheme.text);
-	wetNameLabel->setBorderSize (juce::BorderSize<int> (0));
-	wetNameLabel->setFont (promptFont);
-	aw->addAndMakeVisible (wetNameLabel);
-
-	auto* dryDbLabel = new juce::Label ("", "dB");
-	dryDbLabel->setJustificationType (juce::Justification::centredLeft);
-	dryDbLabel->setColour (juce::Label::textColourId, scheme.text);
-	dryDbLabel->setBorderSize (juce::BorderSize<int> (0));
-	dryDbLabel->setFont (promptFont);
-	aw->addAndMakeVisible (dryDbLabel);
-
-	auto* wetDbLabel = new juce::Label ("", "dB");
-	wetDbLabel->setJustificationType (juce::Justification::centredLeft);
-	wetDbLabel->setColour (juce::Label::textColourId, scheme.text);
-	wetDbLabel->setBorderSize (juce::BorderSize<int> (0));
-	wetDbLabel->setFont (promptFont);
-	aw->addAndMakeVisible (wetDbLabel);
-
-	// Prepare TextEditors
-	preparePromptTextEditor (*aw, "dryLevel", scheme.bg, scheme.text, scheme.fg, promptFont, false);
-	preparePromptTextEditor (*aw, "wetLevel", scheme.bg, scheme.text, scheme.fg, promptFont, false);
-
-	// Re-callable layout
-	auto layoutRows = [aw, dryNameLabel, wetNameLabel, dryDbLabel, wetDbLabel,
-	                    dryBar, wetBar, promptFont, margin] ()
-	{
-		auto* dryTe = aw->getTextEditor ("dryLevel");
-		auto* wetTe = aw->getTextEditor ("wetLevel");
-		if (dryTe == nullptr || wetTe == nullptr) return;
-
-		const int buttonsTop = getAlertButtonsTop (*aw);
-		const int rowH       = dryTe->getHeight();
-		const int barH       = juce::jmax (10, rowH / 2);
-		const int barGap     = juce::jmax (2, rowH / 6);
-		const int gap        = juce::jmax (4, rowH / 3);
-		const int rowTotal   = rowH + barGap + barH;
-		const int totalH     = rowTotal * 2 + gap;
-		const int startY     = juce::jmax (kPromptEditorMinTopPx, (buttonsTop - totalH) / 2);
-
-		const int barX = margin;
-		const int barR = aw->getWidth() - margin;
-
-		const int nameW = stringWidth (promptFont, "WET") + 6;
-		const int hzGap = 2;
-		const int dbW   = stringWidth (promptFont, "dB") + 2;
-
-		auto placeRow = [&] (juce::Label* nameLabel, juce::TextEditor* te,
-		                     juce::Label* dbLabel, PromptBar* bar, int y)
-		{
-			nameLabel->setFont (promptFont);
-			dbLabel->setFont (promptFont);
-
-			nameLabel->setBounds (barX, y, nameW, rowH);
-
-			const int midL = barX + nameW;
-			const int midR = barR;
-			const int midW = midR - midL;
-
-			const auto txt   = te->getText();
-			const int textW  = juce::jmax (1, stringWidth (promptFont, txt));
-			constexpr int kEditorPad = 6;
-			const int editorW = textW + kEditorPad * 2;
-			const int groupW  = editorW + hzGap + dbW;
-
-			const int groupX = midL + juce::jmax (0, (midW - groupW) / 2);
-
-			te->setBounds (groupX, y, editorW, rowH);
-			dbLabel->setBounds (groupX + editorW + hzGap, y, dbW, rowH);
-
-			const int barW = juce::jmax (60, barR - barX);
-			bar->setBounds (barX, y + rowH + barGap, barW, barH);
-		};
-
-		placeRow (dryNameLabel, dryTe, dryDbLabel, dryBar, startY);
-		placeRow (wetNameLabel, wetTe, wetDbLabel, wetBar, startY + rowTotal + gap);
-	};
-
-	layoutRows();
-	*layoutFn = layoutRows;
-
-	preparePromptTextEditor (*aw, "dryLevel", scheme.bg, scheme.text, scheme.fg, promptFont, false);
-	preparePromptTextEditor (*aw, "wetLevel", scheme.bg, scheme.text, scheme.fg, promptFont, false);
-	layoutRows();
-
-	styleAlertButtons (*aw, lnf);
-
-	// Store originals for CANCEL restore
-	const float origDry = curDry;
-	const float origWet = curWet;
-
-	fitAlertWindowToEditor (*aw, safeThis.getComponent(), [layoutRows] (juce::AlertWindow& a)
-	{
-		layoutAlertWindowButtons (a);
-		layoutRows();
-	});
-
-	embedAlertWindowInOverlay (safeThis.getComponent(), aw);
-
-	aw->enterModalState (true,
-		juce::ModalCallbackFunction::create (
-			[safeThis, aw, origDry, origWet] (int result)
-		{
-			std::unique_ptr<juce::AlertWindow> killer (aw);
-
-			if (safeThis == nullptr)
-				return;
-
-			if (result != 1)
-			{
-				// CANCEL - restore original values
-				auto& p = safeThis->audioProcessor;
-				auto setP = [&p] (const char* id, float plain)
-				{
-					if (auto* param = p.getValueTreeState().getParameter (id))
-						param->setValueNotifyingHost (param->convertTo0to1 (plain));
-				};
-				setP (CABTRAudioProcessor::kParamDryLevel, origDry);
-				setP (CABTRAudioProcessor::kParamWetLevel, origWet);
-				safeThis->dualMixBar_.updateFromProcessor();
-			}
-
-			safeThis->setPromptOverlayActive (false);
-		}),
-		false);
-}
-
-//==============================================================================
-//  FILTER prompt (HP + LP frequencies, on/off, slope)
-//==============================================================================
-void CABTRAudioProcessorEditor::openFilterPrompt (int loaderIndex)
-{
-	using namespace TR;
-	lnf.setScheme (activeScheme);
-	const auto scheme = activeScheme;
-	const juce::Font promptFont (juce::FontOptions (34.0f).withStyle ("Bold"));
-	const juce::Font sideFont   (juce::FontOptions (24.0f).withStyle ("Bold"));
-
-	auto& proc = audioProcessor;
-	auto& vts = proc.getValueTreeState();
-
-	auto pickId = [&] (const char* a, const char* b, const char* c) -> const char* {
-		return loaderIndex == 0 ? a : (loaderIndex == 1 ? b : c);
-	};
-	const char* hpFreqId  = pickId (CABTRAudioProcessor::kParamHpFreqA,  CABTRAudioProcessor::kParamHpFreqB,  CABTRAudioProcessor::kParamHpFreqC);
-	const char* lpFreqId  = pickId (CABTRAudioProcessor::kParamLpFreqA,  CABTRAudioProcessor::kParamLpFreqB,  CABTRAudioProcessor::kParamLpFreqC);
-	const char* hpOnId    = pickId (CABTRAudioProcessor::kParamHpOnA,    CABTRAudioProcessor::kParamHpOnB,    CABTRAudioProcessor::kParamHpOnC);
-	const char* lpOnId    = pickId (CABTRAudioProcessor::kParamLpOnA,    CABTRAudioProcessor::kParamLpOnB,    CABTRAudioProcessor::kParamLpOnC);
-	const char* hpSlopeId = pickId (CABTRAudioProcessor::kParamHpSlopeA, CABTRAudioProcessor::kParamHpSlopeB, CABTRAudioProcessor::kParamHpSlopeC);
-	const char* lpSlopeId = pickId (CABTRAudioProcessor::kParamLpSlopeA, CABTRAudioProcessor::kParamLpSlopeB, CABTRAudioProcessor::kParamLpSlopeC);
-
-	const float hpFreq  = vts.getRawParameterValue (hpFreqId)->load();
-	const float lpFreq  = vts.getRawParameterValue (lpFreqId)->load();
-	const bool  hpOn    = vts.getRawParameterValue (hpOnId)->load() > 0.5f;
-	const bool  lpOn    = vts.getRawParameterValue (lpOnId)->load() > 0.5f;
-	const int   hpSlope = juce::jlimit (0, 2, (int) vts.getRawParameterValue (hpSlopeId)->load());
-	const int   lpSlope = juce::jlimit (0, 2, (int) vts.getRawParameterValue (lpSlopeId)->load());
-
-	auto* aw = new juce::AlertWindow ("", "", juce::AlertWindow::NoIcon);
-	aw->setLookAndFeel (&lnf);
-
-	// Inline PromptBar for freq dragging
-	struct PromptBar : public juce::Component
-	{
-		TRScheme colours;
-		float value01    = 0.5f;
-		float default01  = 0.5f;
-		std::function<void (float)> onValueChanged;
-
-		PromptBar (const TRScheme& s, float initial01, float def01)
-			: colours (s), value01 (initial01), default01 (def01) {}
-
-		void paint (juce::Graphics& g) override
-		{
-			const auto r = getLocalBounds().toFloat();
-			g.setColour (colours.outline);
-			g.drawRect (r, 4.0f);
-			const float pad = 7.0f;
-			auto inner = r.reduced (pad);
-			g.setColour (colours.bg);
-			g.fillRect (inner);
-			const float fillW = juce::jlimit (0.0f, inner.getWidth(), inner.getWidth() * value01);
-			g.setColour (colours.fg);
-			g.fillRect (inner.withWidth (fillW));
-		}
-
-		void mouseDown (const juce::MouseEvent& e) override { updateFromMouse (e); }
-		void mouseDrag (const juce::MouseEvent& e) override { updateFromMouse (e); }
-		void mouseDoubleClick (const juce::MouseEvent&) override { setValue (default01); }
-
-		void setValue (float v)
-		{
-			value01 = juce::jlimit (0.0f, 1.0f, v);
-			repaint();
-			if (onValueChanged)
-				onValueChanged (value01);
-		}
-
-	private:
-		void updateFromMouse (const juce::MouseEvent& e)
-		{
-			const float pad = 7.0f;
-			const float innerW = (float) getWidth() - pad * 2.0f;
-			setValue (innerW > 0.0f ? ((float) e.x - pad) / innerW : 0.0f);
-		}
-	};
-
-	// Freq normalisation helpers (log scale 20..20000)
-	auto freqToNorm = [] (float freq) -> float
-	{
-		constexpr float minF = 20.0f, maxF = 20000.0f;
-		return std::log2 (juce::jlimit (minF, maxF, freq) / minF) / std::log2 (maxF / minF);
-	};
-	auto normToFreq = [] (float n) -> float
-	{
-		constexpr float minF = 20.0f, maxF = 20000.0f;
-		return minF * std::pow (2.0f, juce::jlimit (0.0f, 1.0f, n) * std::log2 (maxF / minF));
-	};
-
-	struct UnitInputFilter : juce::TextEditor::InputFilter
-	{
-		float maxValue = 1.0f;
-		int maxLength = 4;
-		bool allowDecimal = true;
-
-		UnitInputFilter (float maxVal, int maxLen, bool decimal)
-			: maxValue (maxVal), maxLength (maxLen), allowDecimal (decimal) {}
-
-		juce::String filterNewText (juce::TextEditor& editor, const juce::String& newText) override
-		{
-			const bool existingHasDot = editor.getText().containsChar ('.');
-			bool seenDot = false;
-			juce::String result;
-
-			for (auto c : newText)
-			{
-				if (c == '.')
-				{
-					if (! allowDecimal || seenDot || existingHasDot)
-						continue;
-					seenDot = true;
-					result += c;
-				}
-				else if (juce::CharacterFunctions::isDigit (c))
-				{
-					result += c;
-				}
-
-				if (result.length() >= maxLength)
-					break;
-			}
-
-			juce::String proposed = editor.getText();
-			const int insertPos = editor.getCaretPosition();
-			proposed = proposed.substring (0, insertPos) + result
-			         + proposed.substring (insertPos + editor.getHighlightedText().length());
-
-			if (proposed.length() > maxLength || proposed.getFloatValue() > maxValue)
-				return {};
-
-			if (allowDecimal && proposed.length() > 1 && proposed[0] == '0' && proposed[1] != '.')
-				return {};
-
-			return result;
-		}
-	};
-
-	auto formatFilterPromptFrequencyValue = [] (float hz)
-	{
-		const float clamped = juce::jlimit (20.0f, 20000.0f, hz);
-		if (clamped >= 10000.0f)
-			return juce::String (juce::roundToInt (clamped / 1000.0f));
-		if (clamped >= 1000.0f)
-			return juce::String (clamped / 1000.0f, 1);
-		return juce::String (juce::roundToInt (clamped));
-	};
-
-	aw->addTextEditor ("hpFreq", formatFilterPromptFrequencyValue (hpFreq), juce::String());
-	auto* hpBar = new PromptBar (scheme, freqToNorm (hpFreq), freqToNorm (CABTRAudioProcessor::kFilterHpFreqDefault));
-	aw->addAndMakeVisible (hpBar);
-
-	aw->addTextEditor ("lpFreq", formatFilterPromptFrequencyValue (lpFreq), juce::String());
-	auto* lpBar = new PromptBar (scheme, freqToNorm (lpFreq), freqToNorm (CABTRAudioProcessor::kFilterLpFreqDefault));
-	aw->addAndMakeVisible (lpBar);
-
-	// HP on/off toggle
-	auto* hpToggle = new PromptToggleButton ("");
-	hpToggle->setToggleState (hpOn, juce::dontSendNotification);
-	hpToggle->setLookAndFeel (&lnf);
-	aw->addAndMakeVisible (hpToggle);
-
-	// LP on/off toggle
-	auto* lpToggle = new PromptToggleButton ("");
-	lpToggle->setToggleState (lpOn, juce::dontSendNotification);
-	lpToggle->setLookAndFeel (&lnf);
-	aw->addAndMakeVisible (lpToggle);
-
-	// Clickable slope labels (cycle 6->12->24->6 on click)
-	auto slopeToText = [] (int s) -> juce::String
-	{
-		if (s == 0) return "6dB";
-		if (s == 1) return "12dB";
-		return "24dB";
-	};
-
-	auto* hpSlopeLabel = new juce::Label ("", slopeToText (hpSlope));
-	hpSlopeLabel->setJustificationType (juce::Justification::centredRight);
-	hpSlopeLabel->setColour (juce::Label::textColourId, scheme.text);
-	hpSlopeLabel->setBorderSize (juce::BorderSize<int> (0));
-	aw->addAndMakeVisible (hpSlopeLabel);
-
-	auto* lpSlopeLabel = new juce::Label ("", slopeToText (lpSlope));
-	lpSlopeLabel->setJustificationType (juce::Justification::centredRight);
-	lpSlopeLabel->setColour (juce::Label::textColourId, scheme.text);
-	lpSlopeLabel->setBorderSize (juce::BorderSize<int> (0));
-	aw->addAndMakeVisible (lpSlopeLabel);
-
-	// Shared state
-	auto hpSlopeVal = std::make_shared<int> (hpSlope);
-	auto lpSlopeVal = std::make_shared<int> (lpSlope);
-	auto syncing    = std::make_shared<bool> (false);
-	auto layoutFn   = std::make_shared<std::function<void()>> ([] {});
-
-	juce::Component::SafePointer<CABTRAudioProcessorEditor> safeThis (this);
-
-	// Capture param IDs for lambda usage
-	const juce::String hpFreqIdStr (hpFreqId);
-	const juce::String lpFreqIdStr (lpFreqId);
-	const juce::String hpOnIdStr (hpOnId);
-	const juce::String lpOnIdStr (lpOnId);
-	const juce::String hpSlopeIdStr (hpSlopeId);
-	const juce::String lpSlopeIdStr (lpSlopeId);
-
-	auto* hpNameLabel = new juce::Label ("", "HP");
-	hpNameLabel->setJustificationType (juce::Justification::centredLeft);
-	hpNameLabel->setColour (juce::Label::textColourId, scheme.text);
-	hpNameLabel->setBorderSize (juce::BorderSize<int> (0));
-	hpNameLabel->setFont (promptFont);
-	aw->addAndMakeVisible (hpNameLabel);
-
-	auto* lpNameLabel = new juce::Label ("", "LP");
-	lpNameLabel->setJustificationType (juce::Justification::centredLeft);
-	lpNameLabel->setColour (juce::Label::textColourId, scheme.text);
-	lpNameLabel->setBorderSize (juce::BorderSize<int> (0));
-	lpNameLabel->setFont (promptFont);
-	aw->addAndMakeVisible (lpNameLabel);
-
-	auto* hpHzLabel = new juce::Label ("", "Hz");
-	hpHzLabel->setJustificationType (juce::Justification::centredLeft);
-	hpHzLabel->setColour (juce::Label::textColourId, scheme.text);
-	hpHzLabel->setBorderSize (juce::BorderSize<int> (0));
-	hpHzLabel->setFont (promptFont);
-	hpHzLabel->setMinimumHorizontalScale (1.0f);
-	aw->addAndMakeVisible (hpHzLabel);
-
-	auto* lpHzLabel = new juce::Label ("", "Hz");
-	lpHzLabel->setJustificationType (juce::Justification::centredLeft);
-	lpHzLabel->setColour (juce::Label::textColourId, scheme.text);
-	lpHzLabel->setBorderSize (juce::BorderSize<int> (0));
-	lpHzLabel->setFont (promptFont);
-	lpHzLabel->setMinimumHorizontalScale (1.0f);
-	aw->addAndMakeVisible (lpHzLabel);
-
-	auto updateFilterPromptPresentation = [formatFilterPromptFrequencyValue] (juce::TextEditor* te,
-	                                                                          juce::Label* unitLabel,
-	                                                                          float freqHz,
-	                                                                          bool rewriteText)
-	{
-		if (te == nullptr || unitLabel == nullptr)
-			return;
-
-		const float clamped = juce::jlimit (20.0f, 20000.0f, freqHz);
-		const bool useKhz = clamped >= 1000.0f;
-		unitLabel->setText (useKhz ? "kHz" : "Hz", juce::dontSendNotification);
-		te->setInputFilter (new UnitInputFilter (useKhz ? 20.0f : 20000.0f,
-		                                         useKhz ? 4 : 5,
-		                                         useKhz),
-		                    true);
-		if (rewriteText)
-			te->setText (formatFilterPromptFrequencyValue (clamped), juce::dontSendNotification);
-	};
-
-	auto parseFilterPromptFrequency = [] (juce::TextEditor* te, juce::Label* unitLabel, float fallbackHz)
-	{
-		if (te == nullptr || unitLabel == nullptr)
-			return juce::jlimit (20.0f, 20000.0f, fallbackHz);
-
-		const bool useKhz = unitLabel->getText() == "kHz";
-		const float raw = (float) te->getText().getFloatValue();
-		return juce::jlimit (20.0f, 20000.0f, raw * (useKhz ? 1000.0f : 1.0f));
-	};
-
-	preparePromptTextEditor (*aw, "hpFreq", scheme.bg, scheme.text, scheme.fg, promptFont, false);
-	preparePromptTextEditor (*aw, "lpFreq", scheme.bg, scheme.text, scheme.fg, promptFont, false);
-	if (auto* te = aw->getTextEditor ("hpFreq"))
-		updateFilterPromptPresentation (te, hpHzLabel, hpFreq, true);
-	if (auto* te = aw->getTextEditor ("lpFreq"))
-		updateFilterPromptPresentation (te, lpHzLabel, lpFreq, true);
-
-	auto pushParams = [safeThis, hpToggle, lpToggle, hpSlopeVal, lpSlopeVal,
-	                    hpHzLabel, lpHzLabel, parseFilterPromptFrequency, aw,
-	                    hpFreqIdStr, lpFreqIdStr, hpOnIdStr, lpOnIdStr,
-	                    hpSlopeIdStr, lpSlopeIdStr, loaderIndex] ()
-	{
-		if (safeThis == nullptr) return;
-		auto& p = safeThis->audioProcessor;
-		auto& vts = p.getValueTreeState();
-		auto setP = [&vts] (const juce::String& id, float plain)
-		{
-			if (auto* param = vts.getParameter (id))
-				param->setValueNotifyingHost (param->convertTo0to1 (plain));
-		};
-
-		auto* hpTe = aw->getTextEditor ("hpFreq");
-		auto* lpTe = aw->getTextEditor ("lpFreq");
-		float hpF = parseFilterPromptFrequency (hpTe, hpHzLabel, 20.0f);
-		float lpF = parseFilterPromptFrequency (lpTe, lpHzLabel, 20000.0f);
-		if (hpF > lpF) { const float mid = (hpF + lpF) * 0.5f; hpF = mid; lpF = mid; }
-		if (hpTe) setP (hpFreqIdStr, hpF);
-		if (lpTe) setP (lpFreqIdStr, lpF);
-		setP (hpSlopeIdStr, (float) *hpSlopeVal);
-		setP (lpSlopeIdStr, (float) *lpSlopeVal);
-
-		if (auto* hpOnParam = vts.getParameter (hpOnIdStr))
-			hpOnParam->setValueNotifyingHost (hpToggle->getToggleState() ? 1.0f : 0.0f);
-		if (auto* lpOnParam = vts.getParameter (lpOnIdStr))
-			lpOnParam->setValueNotifyingHost (lpToggle->getToggleState() ? 1.0f : 0.0f);
-
-		auto& fb = loaderIndex == 0 ? safeThis->filterBarA_ : (loaderIndex == 1 ? safeThis->filterBarB_ : safeThis->filterBarC_);
-		fb.updateFromProcessor();
-	};
-
-	// Slope label click -> cycle value and push
-	struct SlopeCycler : public juce::MouseListener
-	{
-		std::shared_ptr<int> val;
-		juce::Label* label;
-		std::function<juce::String (int)> toText;
-		std::function<void()> push;
-		std::shared_ptr<std::function<void()>> layout;
-		void mouseDown (const juce::MouseEvent& e) override
-		{
-			if (e.mods.isPopupMenu())
-				return;
-			*val = (*val + 1) % 3;
-			label->setText (toText (*val), juce::dontSendNotification);
-			push();
-			if (layout && *layout) (*layout)();
-		}
-	};
-
-	hpSlopeLabel->setInterceptsMouseClicks (true, false);
-	auto* hpCycler = new SlopeCycler();
-	hpCycler->val = hpSlopeVal;
-	hpCycler->label = hpSlopeLabel;
-	hpCycler->toText = slopeToText;
-	hpCycler->push = pushParams;
-	hpCycler->layout = layoutFn;
-	hpSlopeLabel->addMouseListener (hpCycler, false);
-
-	lpSlopeLabel->setInterceptsMouseClicks (true, false);
-	auto* lpCycler = new SlopeCycler();
-	lpCycler->val = lpSlopeVal;
-	lpCycler->label = lpSlopeLabel;
-	lpCycler->toText = slopeToText;
-	lpCycler->push = pushParams;
-	lpCycler->layout = layoutFn;
-	lpSlopeLabel->addMouseListener (lpCycler, false);
-
-	auto hpCyclerGuard = std::shared_ptr<SlopeCycler> (hpCycler);
-	auto lpCyclerGuard = std::shared_ptr<SlopeCycler> (lpCycler);
-
-	hpToggle->onClick = pushParams;
-	lpToggle->onClick = pushParams;
-
-	auto* hpTe = aw->getTextEditor ("hpFreq");
-	auto* lpTe = aw->getTextEditor ("lpFreq");
-
-	auto barToText = [aw, syncing, normToFreq, pushParams, hpBar, lpBar,
-	                  hpHzLabel, lpHzLabel, updateFilterPromptPresentation, layoutFn] (const char* editorId, float v01, bool isHp)
-	{
-		if (*syncing) return;
-		*syncing = true;
-		if (isHp)
-			v01 = juce::jmin (v01, lpBar->value01);
-		else
-			v01 = juce::jmax (v01, hpBar->value01);
-
-		if (isHp) { hpBar->value01 = v01; hpBar->repaint(); }
-		else      { lpBar->value01 = v01; lpBar->repaint(); }
-
-		if (auto* te = aw->getTextEditor (editorId))
-		{
-			updateFilterPromptPresentation (te,
-			                                isHp ? hpHzLabel : lpHzLabel,
-			                                normToFreq (v01),
-			                                true);
-			te->selectAll();
-		}
-		*syncing = false;
-		pushParams();
-		if (layoutFn && *layoutFn) (*layoutFn)();
-	};
-
-	hpBar->onValueChanged = [barToText] (float v) { barToText ("hpFreq", v, true); };
-	lpBar->onValueChanged = [barToText] (float v) { barToText ("lpFreq", v, false); };
-
-	auto textToBar = [syncing, freqToNorm, pushParams, aw, hpBar, lpBar,
-	                  hpHzLabel, lpHzLabel, parseFilterPromptFrequency, updateFilterPromptPresentation]
-	                 (juce::TextEditor* te, PromptBar* bar, bool isHp)
-	{
-		if (*syncing || te == nullptr || bar == nullptr) return;
-		*syncing = true;
-		juce::Label* unitLabel = isHp ? hpHzLabel : lpHzLabel;
-		const float fallback = isHp ? 20.0f : 20000.0f;
-		float freq = parseFilterPromptFrequency (te, unitLabel, fallback);
-		auto* otherTe = aw->getTextEditor (isHp ? "lpFreq" : "hpFreq");
-		juce::Label* otherUnit = isHp ? lpHzLabel : hpHzLabel;
-		const float otherFallback = isHp ? 20000.0f : 20.0f;
-		const float otherFreq = parseFilterPromptFrequency (otherTe, otherUnit, otherFallback);
-		if (isHp) freq = juce::jmin (freq, otherFreq);
-		else      freq = juce::jmax (freq, otherFreq);
-		updateFilterPromptPresentation (te, unitLabel, freq, true);
-		bar->value01 = freqToNorm (freq);
-		bar->repaint();
-		*syncing = false;
-		pushParams();
-	};
-
-	if (hpTe != nullptr)
-		hpTe->onTextChange = [syncing, textToBar, hpTe, hpBar, layoutFn] () { textToBar (hpTe, hpBar, true); if (*layoutFn) (*layoutFn)(); };
-	if (lpTe != nullptr)
-		lpTe->onTextChange = [syncing, textToBar, lpTe, lpBar, layoutFn] () { textToBar (lpTe, lpBar, false); if (*layoutFn) (*layoutFn)(); };
-
-	// Buttons
-	aw->addButton ("OK",     1, juce::KeyPress (juce::KeyPress::returnKey));
-	aw->addButton ("CANCEL", 0, juce::KeyPress (juce::KeyPress::escapeKey));
-	aw->setEscapeKeyCancels (true);
-
-	applyPromptShellSize (*aw);
-	layoutAlertWindowButtons (*aw);
-
-	struct ToggleForwarder : public juce::MouseListener
-	{
-		juce::ToggleButton* toggle = nullptr;
-		void mouseDown (const juce::MouseEvent& e) override
-		{
-			if (! e.mods.isPopupMenu() && toggle != nullptr)
-				toggle->setToggleState (! toggle->getToggleState(), juce::sendNotification);
-		}
-	};
-	hpNameLabel->setInterceptsMouseClicks (true, false);
-	auto* hpFwd = new ToggleForwarder();
-	hpFwd->toggle = hpToggle;
-	hpNameLabel->addMouseListener (hpFwd, false);
-
-	lpNameLabel->setInterceptsMouseClicks (true, false);
-	auto* lpFwd = new ToggleForwarder();
-	lpFwd->toggle = lpToggle;
-	lpNameLabel->addMouseListener (lpFwd, false);
-
-	auto hpFwdGuard = std::shared_ptr<ToggleForwarder> (hpFwd);
-	auto lpFwdGuard = std::shared_ptr<ToggleForwarder> (lpFwd);
-
-	const int margin = kPromptInnerMargin;
-	constexpr int toggleSide = 26;
-	auto layoutRows = [aw, hpToggle, lpToggle,
-	                    hpNameLabel, lpNameLabel, hpHzLabel, lpHzLabel,
-	                    hpSlopeLabel, lpSlopeLabel,
-	                    hpBar, lpBar, promptFont, sideFont, toggleSide, margin] ()
-	{
-		auto* hpTe = aw->getTextEditor ("hpFreq");
-		auto* lpTe = aw->getTextEditor ("lpFreq");
-		if (hpTe == nullptr || lpTe == nullptr) return;
-
-		const int buttonsTop = getAlertButtonsTop (*aw);
-		const int rowH       = hpTe->getHeight();
-		const int barH       = juce::jmax (10, rowH / 2);
-		const int barGap     = juce::jmax (2, rowH / 6);
-		const int gap        = juce::jmax (4, rowH / 3);
-		const int rowTotal   = rowH + barGap + barH;
-		const int totalH     = rowTotal * 2 + gap;
-		const int startY     = juce::jmax (kPromptEditorMinTopPx, (buttonsTop - totalH) / 2);
-
-		const int barX = margin;
-		const int barR = aw->getWidth() - margin;
-
-		constexpr int toggleVisualInsetLeft = 2;
-		constexpr int tglGap = 4;
-		const int toggleVisualSide = juce::jlimit (14,
-		                                           juce::jmax (14, toggleSide - 2),
-		                                           (int) std::lround ((double) toggleSide * 0.65));
-		const int labelOffset = toggleVisualInsetLeft + toggleVisualSide + tglGap;
-
-		const int nameW  = stringWidth (sideFont, "LP") + 2;
-		const int slopeW = stringWidth (sideFont, "24dB") + 4;
-		const int hzGap  = 1;
-
-		auto placeRow = [&] (juce::ToggleButton* toggle, juce::Label* nameLabel,
-		                     juce::TextEditor* te, juce::Label* hzLabel,
-		                     juce::Label* slopeLabel, PromptBar* bar, int y)
-		{
-			nameLabel->setFont (sideFont);
-			hzLabel->setFont (te->getFont());
-			slopeLabel->setFont (sideFont);
-
-			toggle->setBounds (barX, y + (rowH - toggleSide) / 2, toggleSide, toggleSide);
-			const int nameX = barX + labelOffset;
-			nameLabel->setBounds (nameX, y, nameW, rowH);
-
-			const int slopeX = barR - slopeW;
-			slopeLabel->setBounds (slopeX, y, slopeW, rowH);
-
-			const int midL = nameX + nameW;
-			const int midR = slopeX;
-			const int midW = midR - midL;
-
-			const auto txt   = te->getText();
-			const int textW  = juce::jmax (1, stringWidth (te->getFont(), txt));
-			const bool useKhz = hzLabel->getText() == "kHz";
-			const int worstTextW = stringWidth (te->getFont(), useKhz ? "20.0" : "999");
-			const int unitTextW = stringWidth (hzLabel->getFont(), hzLabel->getText());
-			const int unitW  = stringWidth (hzLabel->getFont(), "kHz") + 8;
-			constexpr int kEditorPad = 6;
-			const int editorW = juce::jmax (28, juce::jmax (textW, worstTextW) + kEditorPad * 2);
-			const int visualW = textW + hzGap + unitTextW;
-			const int blockLeft = midL + juce::jmax (0, (midW - visualW) / 2);
-			const int groupX = blockLeft - ((editorW - textW) / 2);
-
-			te->setJustification (juce::Justification::centred);
-			te->setBounds (groupX, y, editorW, rowH);
-			hzLabel->setBounds (blockLeft + textW + hzGap, y, unitW, rowH);
-
-			const int barW = juce::jmax (60, barR - barX);
-			bar->setBounds (barX, y + rowH + barGap, barW, barH);
-		};
-
-		placeRow (hpToggle, hpNameLabel, hpTe, hpHzLabel, hpSlopeLabel, hpBar, startY);
-		placeRow (lpToggle, lpNameLabel, lpTe, lpHzLabel, lpSlopeLabel, lpBar, startY + rowTotal + gap);
-	};
-
-	layoutRows();
-	*layoutFn = layoutRows;
-
-	preparePromptTextEditor (*aw, "hpFreq", scheme.bg, scheme.text, scheme.fg, promptFont, false);
-	preparePromptTextEditor (*aw, "lpFreq", scheme.bg, scheme.text, scheme.fg, promptFont, false);
-	if (auto* te = aw->getTextEditor ("hpFreq"))
-		updateFilterPromptPresentation (te, hpHzLabel, hpFreq, true);
-	if (auto* te = aw->getTextEditor ("lpFreq"))
-		updateFilterPromptPresentation (te, lpHzLabel, lpFreq, true);
-	layoutRows();
-	focusAndSelectPromptTextEditor (*aw, "hpFreq");
-
-	styleAlertButtons (*aw, lnf);
-
-	// Original values for CANCEL restore
-	const float origHpFreq  = hpFreq;
-	const float origLpFreq  = lpFreq;
-	const bool  origHpOn    = hpOn;
-	const bool  origLpOn    = lpOn;
-	const int   origHpSlope = hpSlope;
-	const int   origLpSlope = lpSlope;
-
-	setPromptOverlayActive (true);
-
-	fitAlertWindowToEditor (*aw, safeThis.getComponent(), [layoutRows] (juce::AlertWindow& a)
-	{
-		layoutAlertWindowButtons (a);
-		layoutRows();
-	});
-
-	embedAlertWindowInOverlay (safeThis.getComponent(), aw);
-
-	aw->enterModalState (true,
-		juce::ModalCallbackFunction::create (
-			[safeThis, aw, origHpFreq, origLpFreq, origHpOn, origLpOn,
-			 origHpSlope, origLpSlope,
-			 hpCyclerGuard, lpCyclerGuard, hpFwdGuard, lpFwdGuard, loaderIndex,
-			 hpFreqIdStr, lpFreqIdStr, hpOnIdStr, lpOnIdStr,
-			 hpSlopeIdStr, lpSlopeIdStr] (int result)
-		{
-			std::unique_ptr<juce::AlertWindow> killer (aw);
-
-			if (safeThis == nullptr)
-				return;
-
-			if (result != 1)
-			{
-				// CANCEL - restore original values
-				auto& vts = safeThis->audioProcessor.getValueTreeState();
-				auto setP = [&vts] (const juce::String& id, float plain)
-				{
-					if (auto* param = vts.getParameter (id))
-						param->setValueNotifyingHost (param->convertTo0to1 (plain));
-				};
-				setP (hpFreqIdStr, origHpFreq);
-				setP (lpFreqIdStr, origLpFreq);
-				setP (hpSlopeIdStr, (float) origHpSlope);
-				setP (lpSlopeIdStr, (float) origLpSlope);
-				if (auto* hpOnParam = vts.getParameter (hpOnIdStr))
-					hpOnParam->setValueNotifyingHost (origHpOn ? 1.0f : 0.0f);
-				if (auto* lpOnParam = vts.getParameter (lpOnIdStr))
-					lpOnParam->setValueNotifyingHost (origLpOn ? 1.0f : 0.0f);
-
-				auto& fb = loaderIndex == 0 ? safeThis->filterBarA_ : (loaderIndex == 1 ? safeThis->filterBarB_ : safeThis->filterBarC_);
-				fb.updateFromProcessor();
-			}
-
-			safeThis->setPromptOverlayActive (false);
-		}),
-		false);
-}
-
-//==============================================================================
-//  CHAOS prompt (AMOUNT + SPEED)
-//==============================================================================
-void CABTRAudioProcessorEditor::openChaosPrompt (int loaderIndex, bool isFilter)
-{
-	using namespace TR;
-	lnf.setScheme (activeScheme);
-	const auto scheme = activeScheme;
-
-	const char* amtId = isFilter
-	    ? (loaderIndex == 0 ? CABTRAudioProcessor::kParamChaosAmtFilterA
-	                        : (loaderIndex == 1 ? CABTRAudioProcessor::kParamChaosAmtFilterB
-	                                            : CABTRAudioProcessor::kParamChaosAmtFilterC))
-	    : (loaderIndex == 0 ? CABTRAudioProcessor::kParamChaosAmtA
-	                        : (loaderIndex == 1 ? CABTRAudioProcessor::kParamChaosAmtB
-	                                            : CABTRAudioProcessor::kParamChaosAmtC));
-	const char* spdId = isFilter
-	    ? (loaderIndex == 0 ? CABTRAudioProcessor::kParamChaosSpdFilterA
-	                        : (loaderIndex == 1 ? CABTRAudioProcessor::kParamChaosSpdFilterB
-	                                            : CABTRAudioProcessor::kParamChaosSpdFilterC))
-	    : (loaderIndex == 0 ? CABTRAudioProcessor::kParamChaosSpdA
-	                        : (loaderIndex == 1 ? CABTRAudioProcessor::kParamChaosSpdB
-	                                            : CABTRAudioProcessor::kParamChaosSpdC));
-
-	const float currentAmt = audioProcessor.getValueTreeState().getRawParameterValue (amtId)->load();
-	const float currentSpd = audioProcessor.getValueTreeState().getRawParameterValue (spdId)->load();
-
-	auto* aw = new juce::AlertWindow ("", "", juce::AlertWindow::NoIcon);
-	aw->setLookAndFeel (&lnf);
-
-	aw->addTextEditor ("amt", juce::String (currentAmt, 2), juce::String());
-	aw->addTextEditor ("spd", juce::String (currentSpd, 2), juce::String());
-
-	// Inline bar component
-	struct PromptBar : public juce::Component
-	{
-		TRScheme colours;
-		float value      = 0.5f;
-		float defaultVal = 0.5f;
-		std::function<void (float)> onValueChanged;
-
-		PromptBar (const TRScheme& s, float initial01, float default01)
-			: colours (s), value (initial01), defaultVal (default01) {}
-
-		void paint (juce::Graphics& g) override
-		{
-			const auto r = getLocalBounds().toFloat();
-			g.setColour (colours.outline);
-			g.drawRect (r, 4.0f);
-
-			const float pad = 7.0f;
-			auto inner = r.reduced (pad);
-
-			g.setColour (colours.bg);
-			g.fillRect (inner);
-
-			const float fillW = juce::jlimit (0.0f, inner.getWidth(), inner.getWidth() * value);
-			g.setColour (colours.fg);
-			g.fillRect (inner.withWidth (fillW));
-		}
-
-		void mouseDown (const juce::MouseEvent& e) override  { updateFromMouse (e); }
-		void mouseDrag (const juce::MouseEvent& e) override  { updateFromMouse (e); }
-		void mouseDoubleClick (const juce::MouseEvent&) override { setValue (defaultVal); }
-
-		void setValue (float v01)
-		{
-			value = juce::jlimit (0.0f, 1.0f, v01);
-			repaint();
-			if (onValueChanged)
-				onValueChanged (value);
-		}
-
-	private:
-		void updateFromMouse (const juce::MouseEvent& e)
-		{
-			const float pad = 7.0f;
-			const float innerX = pad;
-			const float innerW = (float) getWidth() - pad * 2.0f;
-			const float v = (innerW > 0.0f) ? ((float) e.x - innerX) / innerW : 0.0f;
-			setValue (v);
-		}
-	};
-
-	struct ResetLabel : public juce::Label
-	{
-		PromptBar* pairedBar = nullptr;
-		void mouseDoubleClick (const juce::MouseEvent&) override
-		{
-			if (pairedBar != nullptr)
-				pairedBar->setValue (pairedBar->defaultVal);
-		}
-	};
-
-	const auto& f = kBoldFont40();
-
-	ResetLabel* amtSuffix  = nullptr;
-	ResetLabel* spdSuffix  = nullptr;
-	juce::Label* amtUnitLabel = nullptr;
-	juce::Label* spdUnitLabel = nullptr;
-
-	auto setupField = [&] (const char* editorId, const juce::String& suffixText,
-	                       const juce::String& unitText, bool useDecimalFilter,
-	                       ResetLabel*& suffixOut, juce::Label*& unitOut)
-	{
-		if (auto* te = aw->getTextEditor (editorId))
-		{
-			te->setFont (f);
-			te->applyFontToAllText (f);
-
-			if (useDecimalFilter)
-			{
-				// Allow digits and one decimal point, max 6 chars
-				te->setInputRestrictions (6, "0123456789.");
-			}
-			else
-			{
-				te->setInputFilter (new NumericInputFilter (0.0, 100.0, 6, 2), true);
-			}
-
-			auto r = te->getBounds();
-			r.setHeight ((int) (f.getHeight() * kPromptEditorHeightScale) + kPromptEditorHeightPadPx);
-			te->setBounds (r);
-
-			suffixOut = new ResetLabel();
-			suffixOut->setText (suffixText, juce::dontSendNotification);
-			suffixOut->setJustificationType (juce::Justification::centredLeft);
-			applyLabelTextColour (*suffixOut, scheme.text);
-			suffixOut->setBorderSize (juce::BorderSize<int> (0));
-			suffixOut->setFont (f);
-			aw->addAndMakeVisible (suffixOut);
-
-			unitOut = new juce::Label ("", unitText);
-			unitOut->setJustificationType (juce::Justification::centredLeft);
-			applyLabelTextColour (*unitOut, scheme.text);
-			unitOut->setBorderSize (juce::BorderSize<int> (0));
-			unitOut->setFont (f);
-			aw->addAndMakeVisible (unitOut);
-		}
-	};
-
-	setupField ("amt", "AMT", "%",  false, amtSuffix, amtUnitLabel);
-	setupField ("spd", "SPD", "Hz", true,  spdSuffix, spdUnitLabel);
-
-	// Bars: AMOUNT 0-100 -> 0..1, SPEED 0.01-100 Hz -> 0..1 (logarithmic)
-	const float spdLogMin = std::log (CABTRAudioProcessor::kChaosSpdMin);
-	const float spdLogMax = std::log (CABTRAudioProcessor::kChaosSpdMax);
-	const float spdLogRange = spdLogMax - spdLogMin;
-
-	auto hzToBar = [spdLogMin, spdLogRange] (float hz) -> float
-	{
-		if (hz <= CABTRAudioProcessor::kChaosSpdMin) return 0.0f;
-		if (hz >= CABTRAudioProcessor::kChaosSpdMax) return 1.0f;
-		return (std::log (hz) - spdLogMin) / spdLogRange;
-	};
-
-	auto barToHz = [spdLogMin, spdLogRange] (float v01) -> float
-	{
-		return std::exp (spdLogMin + v01 * spdLogRange);
-	};
-
-	auto* amtBar = new PromptBar (scheme, currentAmt * 0.01f,
-	                              CABTRAudioProcessor::kChaosAmtDefault * 0.01f);
-	auto* spdBar = new PromptBar (scheme,
-	                              hzToBar (currentSpd),
-	                              hzToBar (CABTRAudioProcessor::kChaosSpdDefault));
-	aw->addAndMakeVisible (amtBar);
-	aw->addAndMakeVisible (spdBar);
-
-	if (amtSuffix != nullptr) amtSuffix->pairedBar = amtBar;
-	if (spdSuffix != nullptr) spdSuffix->pairedBar = spdBar;
-
-	auto syncing = std::make_shared<bool> (false);
-
-	auto* amtApvts = audioProcessor.getValueTreeState().getParameter (amtId);
-	auto* spdApvts = audioProcessor.getValueTreeState().getParameter (spdId);
-
-	// Bar -> text + APVTS
-	auto barToTextAmt = [aw, syncing, amtApvts] (float v01)
-	{
-		if (*syncing) return;
-		*syncing = true;
-		if (auto* te = aw->getTextEditor ("amt"))
-		{
-			te->setText (juce::String (v01 * 100.0f, 2), juce::sendNotification);
-			te->selectAll();
-		}
-		if (amtApvts != nullptr)
-			amtApvts->setValueNotifyingHost (amtApvts->convertTo0to1 (v01 * 100.0f));
-		*syncing = false;
-	};
-
-	auto barToTextSpd = [aw, syncing, spdApvts, barToHz] (float v01)
-	{
-		if (*syncing) return;
-		*syncing = true;
-		const float hz = juce::jlimit (CABTRAudioProcessor::kChaosSpdMin,
-		                               CABTRAudioProcessor::kChaosSpdMax, barToHz (v01));
-		if (auto* te = aw->getTextEditor ("spd"))
-		{
-			te->setText (juce::String (hz, 2), juce::sendNotification);
-			te->selectAll();
-		}
-		if (spdApvts != nullptr)
-			spdApvts->setValueNotifyingHost (spdApvts->convertTo0to1 (hz));
-		*syncing = false;
-	};
-
-	amtBar->onValueChanged = barToTextAmt;
-	spdBar->onValueChanged = barToTextSpd;
-
-	// Layout helper
-	auto layoutRows = [aw, amtSuffix, spdSuffix, amtUnitLabel, spdUnitLabel, amtBar, spdBar] ()
-	{
-		auto* amtTe = aw->getTextEditor ("amt");
-		auto* spdTe = aw->getTextEditor ("spd");
-		if (amtTe == nullptr || spdTe == nullptr)
-			return;
-
-		const int buttonsTop = getAlertButtonsTop (*aw);
-		const int rowH = amtTe->getHeight();
-		const int barH = juce::jmax (10, rowH / 2);
-		const int barGap = juce::jmax (2, rowH / 6);
-		const int rowTotal = rowH + barGap + barH;
-		const int gap = juce::jmax (4, rowH / 3);
-		const int totalH = rowTotal * 2 + gap;
-		const int startY = juce::jmax (kPromptEditorMinTopPx, (buttonsTop - totalH) / 2);
-
-		const int contentPad = kPromptInlineContentPadPx;
-		const int contentW = aw->getWidth() - contentPad * 2;
-		const auto& font = amtTe->getFont();
-		const int spaceW = juce::jmax (2, stringWidth (font, " "));
-
-		auto placeRow = [&] (juce::TextEditor* te, juce::Label* suffix,
-		                     juce::Label* unitLabel, PromptBar* bar, int y)
-		{
-			if (te == nullptr || suffix == nullptr || bar == nullptr)
-				return;
-
-			const int labelW  = stringWidth (suffix->getFont(), suffix->getText()) + 2;
-			const auto txt    = te->getText();
-			const int textW   = juce::jmax (1, stringWidth (font, txt));
-			const int unitW   = (unitLabel != nullptr) ? stringWidth (font, unitLabel->getText()) + 2 : 0;
-
-			constexpr int kEditorTextPadPx = 12;
-			constexpr int kMinEditorWidthPx = 24;
-			const int maxEditorWidthPx = (unitLabel != nullptr && unitLabel->getText() == "Hz")
-				? juce::jmax (80, stringWidth (font, "100.00") + kEditorTextPadPx * 2)
-				: 80;
-			const int editorW = juce::jlimit (kMinEditorWidthPx, maxEditorWidthPx,
-			                                  textW + kEditorTextPadPx * 2);
-
-			const int visualW = labelW + spaceW + textW + unitW;
-			const int centerX = contentPad + contentW / 2;
-			int blockLeft = juce::jlimit (contentPad,
-			                              juce::jmax (contentPad, contentPad + contentW - visualW),
-			                              centerX - visualW / 2);
-
-			suffix->setBounds (blockLeft, y, labelW, rowH);
-
-			int teX = blockLeft + labelW + spaceW - (editorW - textW) / 2;
-			teX = juce::jlimit (contentPad,
-			                    juce::jmax (contentPad, contentPad + contentW - editorW), teX);
-			te->setBounds (teX, y, editorW, rowH);
-
-			if (unitLabel != nullptr)
-			{
-				const int textRightX = blockLeft + labelW + spaceW + textW;
-				unitLabel->setBounds (textRightX, y, unitW, rowH);
-			}
-
-			const int barX = kPromptInnerMargin;
-			const int barW = juce::jmax (60, aw->getWidth() - kPromptInnerMargin * 2);
-			bar->setBounds (barX, y + rowH + barGap, barW, barH);
-		};
-
-		placeRow (amtTe, amtSuffix, amtUnitLabel, amtBar, startY);
-		placeRow (spdTe, spdSuffix, spdUnitLabel, spdBar, startY + rowTotal + gap);
-	};
-
-	// Text -> bar + APVTS
-	auto textToBar = [syncing, hzToBar] (juce::TextEditor* te, PromptBar* bar,
-	                            juce::RangedAudioParameter* param, bool isSpeed)
-	{
-		if (*syncing || te == nullptr || bar == nullptr) return;
-		*syncing = true;
-		const float raw = juce::jlimit (0.0f, 100.0f, te->getText().getFloatValue());
-		if (isSpeed)
-		{
-			const float hz = juce::jlimit (CABTRAudioProcessor::kChaosSpdMin,
-			                               CABTRAudioProcessor::kChaosSpdMax, raw);
-			bar->value = hzToBar (hz);
-			if (param != nullptr)
-				param->setValueNotifyingHost (param->convertTo0to1 (hz));
-		}
-		else
-		{
-			bar->value = raw * 0.01f;
-			if (param != nullptr)
-				param->setValueNotifyingHost (param->convertTo0to1 (raw));
-		}
-		bar->repaint();
-		*syncing = false;
-	};
-
-	if (auto* amtTe = aw->getTextEditor ("amt"))
-		amtTe->onTextChange = [layoutRows, amtTe, amtBar, textToBar, amtApvts] () mutable
-		{
-			textToBar (amtTe, amtBar, amtApvts, false);
-			layoutRows();
-		};
-	if (auto* spdTe = aw->getTextEditor ("spd"))
-		spdTe->onTextChange = [layoutRows, spdTe, spdBar, textToBar, spdApvts] () mutable
-		{
-			textToBar (spdTe, spdBar, spdApvts, true);
-			layoutRows();
-		};
-
-	aw->addButton ("OK", 1, juce::KeyPress (juce::KeyPress::returnKey));
-	aw->addButton ("CANCEL", 0, juce::KeyPress (juce::KeyPress::escapeKey));
-	aw->setEscapeKeyCancels (true);
-	applyPromptShellSize (*aw);
-	layoutAlertWindowButtons (*aw);
-	layoutRows();
-
-	const auto& kChaosFont = kBoldFont40();
-	preparePromptTextEditor (*aw, "amt", scheme.bg, scheme.text, scheme.fg, kChaosFont, false);
-	preparePromptTextEditor (*aw, "spd", scheme.bg, scheme.text, scheme.fg, kChaosFont, false);
-	layoutRows();
-
-	styleAlertButtons (*aw, lnf);
-
-	juce::Component::SafePointer<CABTRAudioProcessorEditor> safeThis (this);
-
-	if (safeThis != nullptr)
-	{
-		fitAlertWindowToEditor (*aw, safeThis.getComponent(), [layoutRows] (juce::AlertWindow& a)
-		{
-			juce::ignoreUnused (a);
-			layoutAlertWindowButtons (a);
-			layoutRows();
-		});
-
-		embedAlertWindowInOverlay (safeThis.getComponent(), aw);
-	}
-	else
-	{
-		aw->centreAroundComponent (this, aw->getWidth(), aw->getHeight());
-		bringPromptWindowToFront (*aw);
-	}
-
-	// Final styling pass
-	{
-		preparePromptTextEditor (*aw, "amt", scheme.bg, scheme.text, scheme.fg, kChaosFont, false);
-		preparePromptTextEditor (*aw, "spd", scheme.bg, scheme.text, scheme.fg, kChaosFont, false);
-		layoutRows();
-
-		if (amtSuffix != nullptr)
-		{
-			if (auto* te = aw->getTextEditor ("amt"))
-			{
-				amtSuffix->setFont (te->getFont());
-				if (amtUnitLabel != nullptr) amtUnitLabel->setFont (te->getFont());
-			}
-		}
-		if (spdSuffix != nullptr)
-		{
-			if (auto* te = aw->getTextEditor ("spd"))
-			{
-				spdSuffix->setFont (te->getFont());
-				if (spdUnitLabel != nullptr) spdUnitLabel->setFont (te->getFont());
-			}
-		}
-
-		layoutRows();
-
-		juce::Component::SafePointer<juce::AlertWindow> safeAw (aw);
-		juce::MessageManager::callAsync ([safeAw]()
-		{
-			if (safeAw == nullptr) return;
-			bringPromptWindowToFront (*safeAw);
-			safeAw->repaint();
-		});
-	}
-
-	aw->enterModalState (true,
-		juce::ModalCallbackFunction::create (
-			[safeThis, aw, amtBar, spdBar,
-			 savedAmt = currentAmt, savedSpd = currentSpd,
-			 amtId, spdId, loaderIndex, isFilter, spdLogMin, spdLogRange] (int result) mutable
-		{
-			std::unique_ptr<juce::AlertWindow> killer (aw);
-
-			if (safeThis != nullptr)
-				safeThis->setPromptOverlayActive (false);
-
-			if (safeThis == nullptr)
-				return;
-
-			if (result != 1)
-			{
-				// CANCEL: revert to original values
-				if (auto* p = safeThis->audioProcessor.getValueTreeState().getParameter (amtId))
-					p->setValueNotifyingHost (p->convertTo0to1 (savedAmt));
-				if (auto* p = safeThis->audioProcessor.getValueTreeState().getParameter (spdId))
-					p->setValueNotifyingHost (p->convertTo0to1 (savedSpd));
-				return;
-			}
-
-			// OK: update tooltip
-			const float newAmt = juce::jlimit (0.0f, 100.0f, amtBar->value * 100.0f);
-			const float newSpd = juce::jlimit (CABTRAudioProcessor::kChaosSpdMin,
-			                                    CABTRAudioProcessor::kChaosSpdMax,
-			                                    std::exp (spdLogMin + juce::jlimit (0.0f, 1.0f, spdBar->value) * spdLogRange));
-			auto tip = formatChaosTooltip (newAmt, newSpd);
-			auto& chaosDisplay = loaderIndex == 0 ? safeThis->chaosDisplayA
-			                   : (loaderIndex == 1 ? safeThis->chaosDisplayB : safeThis->chaosDisplayC);
-			auto& chaosFilterDisplay = loaderIndex == 0 ? safeThis->chaosFilterDisplayA
-			                         : (loaderIndex == 1 ? safeThis->chaosFilterDisplayB : safeThis->chaosFilterDisplayC);
-			if (isFilter)
-				chaosFilterDisplay.setTooltip (tip);
-			else
-				chaosDisplay.setTooltip (tip);
-		}),
-		false);
-}
-
-// ----------------------------------------------------------------
-//  EXP Prompt - right-click on EXP button opens ORDER/RATIO/THRESHOLD
-// ----------------------------------------------------------------
-void CABTRAudioProcessorEditor::openExpPrompt (int loaderIndex)
-{
-	using namespace TR;
-	lnf.setScheme (activeScheme);
-	const auto scheme = activeScheme;
-
-	setPromptOverlayActive (true);
-
-	const auto& orderParamId = loaderIndex == 0 ? CABTRAudioProcessor::kParamExpOrderA
-	                         : loaderIndex == 1 ? CABTRAudioProcessor::kParamExpOrderB
-	                                            : CABTRAudioProcessor::kParamExpOrderC;
-	const auto& ratioParamId = loaderIndex == 0 ? CABTRAudioProcessor::kParamExpRatioA
-	                         : loaderIndex == 1 ? CABTRAudioProcessor::kParamExpRatioB
-	                                            : CABTRAudioProcessor::kParamExpRatioC;
-	const auto& threshParamId = loaderIndex == 0 ? CABTRAudioProcessor::kParamExpThreshA
-	                          : loaderIndex == 1 ? CABTRAudioProcessor::kParamExpThreshB
-	                                             : CABTRAudioProcessor::kParamExpThreshC;
-	const auto& kneeParamId = loaderIndex == 0 ? CABTRAudioProcessor::kParamExpKneeA
-	                        : loaderIndex == 1 ? CABTRAudioProcessor::kParamExpKneeB
-	                                           : CABTRAudioProcessor::kParamExpKneeC;
-	const auto& atkParamId = loaderIndex == 0 ? CABTRAudioProcessor::kParamExpAtkA
-	                       : loaderIndex == 1 ? CABTRAudioProcessor::kParamExpAtkB
-	                                          : CABTRAudioProcessor::kParamExpAtkC;
-	const auto& relParamId = loaderIndex == 0 ? CABTRAudioProcessor::kParamExpRelA
-	                       : loaderIndex == 1 ? CABTRAudioProcessor::kParamExpRelB
-	                                          : CABTRAudioProcessor::kParamExpRelC;
-	const auto& scHpParamId = loaderIndex == 0 ? CABTRAudioProcessor::kParamExpScHpA
-	                        : loaderIndex == 1 ? CABTRAudioProcessor::kParamExpScHpB
-	                                           : CABTRAudioProcessor::kParamExpScHpC;
-	const auto& scLpParamId = loaderIndex == 0 ? CABTRAudioProcessor::kParamExpScLpA
-	                        : loaderIndex == 1 ? CABTRAudioProcessor::kParamExpScLpB
-	                                           : CABTRAudioProcessor::kParamExpScLpC;
-	const auto& scHpOnParamId = loaderIndex == 0 ? CABTRAudioProcessor::kParamExpScHpOnA
-	                          : loaderIndex == 1 ? CABTRAudioProcessor::kParamExpScHpOnB
-	                                             : CABTRAudioProcessor::kParamExpScHpOnC;
-	const auto& scLpOnParamId = loaderIndex == 0 ? CABTRAudioProcessor::kParamExpScLpOnA
-	                          : loaderIndex == 1 ? CABTRAudioProcessor::kParamExpScLpOnB
-	                                             : CABTRAudioProcessor::kParamExpScLpOnC;
-	const auto& scHpSlopeParamId = loaderIndex == 0 ? CABTRAudioProcessor::kParamExpScHpSlopeA
-	                             : loaderIndex == 1 ? CABTRAudioProcessor::kParamExpScHpSlopeB
-	                                                : CABTRAudioProcessor::kParamExpScHpSlopeC;
-	const auto& scLpSlopeParamId = loaderIndex == 0 ? CABTRAudioProcessor::kParamExpScLpSlopeA
-	                             : loaderIndex == 1 ? CABTRAudioProcessor::kParamExpScLpSlopeB
-	                                                : CABTRAudioProcessor::kParamExpScLpSlopeC;
-	const auto& scGainParamId = loaderIndex == 0 ? CABTRAudioProcessor::kParamExpScGainA
-	                          : loaderIndex == 1 ? CABTRAudioProcessor::kParamExpScGainB
-	                                             : CABTRAudioProcessor::kParamExpScGainC;
-
-	const bool currentOrder = audioProcessor.getValueTreeState().getRawParameterValue (orderParamId)->load() >= 0.5f;
-	const float currentRatio = audioProcessor.getValueTreeState().getRawParameterValue (ratioParamId)->load();
-	const float currentThresh = audioProcessor.getValueTreeState().getRawParameterValue (threshParamId)->load();
-	const float currentKnee = audioProcessor.getValueTreeState().getRawParameterValue (kneeParamId)->load();
-	const float currentAtk = audioProcessor.getValueTreeState().getRawParameterValue (atkParamId)->load();
-	const float currentRel = audioProcessor.getValueTreeState().getRawParameterValue (relParamId)->load();
-	const float currentScHp = audioProcessor.getValueTreeState().getRawParameterValue (scHpParamId)->load();
-	const float currentScLp = audioProcessor.getValueTreeState().getRawParameterValue (scLpParamId)->load();
-	const bool currentScHpOn = audioProcessor.getValueTreeState().getRawParameterValue (scHpOnParamId)->load() >= 0.5f;
-	const bool currentScLpOn = audioProcessor.getValueTreeState().getRawParameterValue (scLpOnParamId)->load() >= 0.5f;
-	const int currentScHpSlope = juce::jlimit (CABTRAudioProcessor::kFilterSlopeMin,
-	                                           CABTRAudioProcessor::kFilterSlopeMax,
-	                                           (int) std::lround (audioProcessor.getValueTreeState().getRawParameterValue (scHpSlopeParamId)->load()));
-	const int currentScLpSlope = juce::jlimit (CABTRAudioProcessor::kFilterSlopeMin,
-	                                           CABTRAudioProcessor::kFilterSlopeMax,
-	                                           (int) std::lround (audioProcessor.getValueTreeState().getRawParameterValue (scLpSlopeParamId)->load()));
-	const float currentScGain = audioProcessor.getValueTreeState().getRawParameterValue (scGainParamId)->load();
-
-	auto* aw = new juce::AlertWindow ("", "", juce::AlertWindow::NoIcon);
-	aw->setLookAndFeel (&lnf);
-
-	struct PromptBar : public juce::Component
-	{
-		TRScheme colours;
-		float value = 0.5f;
-		float defaultVal = 0.5f;
-		std::function<void (float)> onValueChanged;
-
-		PromptBar (const TRScheme& s, float initial01, float default01)
-			: colours (s), value (initial01), defaultVal (default01) {}
-
-		void paint (juce::Graphics& g) override
-		{
-			const auto r = getLocalBounds().toFloat();
-			g.setColour (colours.outline);
-			g.drawRect (r, 4.0f);
-			const float pad = 7.0f;
-			auto inner = r.reduced (pad);
-			g.setColour (colours.bg);
-			g.fillRect (inner);
-			const float fillW = juce::jlimit (0.0f, inner.getWidth(), inner.getWidth() * value);
-			g.setColour (colours.fg);
-			g.fillRect (inner.withWidth (fillW));
-		}
-
-		void mouseDown (const juce::MouseEvent& e) override  { updateFromMouse (e); }
-		void mouseDrag (const juce::MouseEvent& e) override  { updateFromMouse (e); }
-		void mouseDoubleClick (const juce::MouseEvent&) override { setValue (defaultVal); }
-
-		void setValue (float v01)
-		{
-			value = juce::jlimit (0.0f, 1.0f, v01);
-			repaint();
-			if (onValueChanged) onValueChanged (value);
-		}
-
-	private:
-		void updateFromMouse (const juce::MouseEvent& e)
-		{
-			const float pad = 7.0f;
-			const float innerX = pad;
-			const float innerW = (float) getWidth() - pad * 2.0f;
-			const float v = (innerW > 0.0f) ? ((float) e.x - innerX) / innerW : 0.0f;
-			setValue (v);
-		}
-	};
-
-	struct ResetLabel : public juce::Label
-	{
-		PromptBar* pairedBar = nullptr;
-		void mouseDoubleClick (const juce::MouseEvent&) override
-		{
-			if (pairedBar != nullptr)
-				pairedBar->setValue (pairedBar->defaultVal);
-		}
-	};
-
-	struct ScFilterUnitInputFilter : juce::TextEditor::InputFilter
-	{
-		float maxValue = 1.0f;
-		int maxLength = 4;
-		bool allowDecimal = true;
-
-		ScFilterUnitInputFilter (float maxVal, int maxLen, bool decimal)
-			: maxValue (maxVal), maxLength (maxLen), allowDecimal (decimal) {}
-
-		juce::String filterNewText (juce::TextEditor& editor, const juce::String& newText) override
-		{
-			const bool existingHasDot = editor.getText().containsChar ('.');
-			bool seenDot = false;
-			juce::String result;
-
-			for (auto c : newText)
-			{
-				if (c == '.')
-				{
-					if (! allowDecimal || seenDot || existingHasDot)
-						continue;
-					seenDot = true;
-					result += c;
-				}
-				else if (juce::CharacterFunctions::isDigit (c))
-				{
-					result += c;
-				}
-
-				if (result.length() >= maxLength)
-					break;
-			}
-
-			juce::String proposed = editor.getText();
-			const int insertPos = editor.getCaretPosition();
-			proposed = proposed.substring (0, insertPos) + result
-			         + proposed.substring (insertPos + editor.getHighlightedText().length());
-
-			if (proposed.length() > maxLength || proposed.getFloatValue() > maxValue)
-				return {};
-
-			if (allowDecimal && proposed.length() > 1 && proposed[0] == '0' && proposed[1] != '.')
-				return {};
-
-			return result;
-		}
-	};
-
-	auto formatScFilterPromptFrequencyValue = [] (float hz)
-	{
-		const float clamped = juce::jlimit (CABTRAudioProcessor::kExpScFreqMin,
-		                                    CABTRAudioProcessor::kExpScFreqMax,
-		                                    hz);
-		if (clamped >= 10000.0f)
-			return juce::String (juce::roundToInt (clamped / 1000.0f));
-		if (clamped >= 1000.0f)
-			return juce::String (clamped / 1000.0f, 1);
-		return juce::String (juce::roundToInt (clamped));
-	};
-
-	const auto& f = kBoldFont40();
-
-	auto* bodyContent = new juce::Component();
-	bodyContent->setComponentID ("expBody");
-
-	auto* orderLegend = new juce::Label ("", "ORDER:");
-	orderLegend->setJustificationType (juce::Justification::centredRight);
-	applyLabelTextColour (*orderLegend, scheme.text);
-	orderLegend->setFont (f);
-	orderLegend->setBorderSize (juce::BorderSize<int> (0));
-	bodyContent->addAndMakeVisible (orderLegend);
-
-	auto* orderLabel = new juce::Label ("", currentOrder ? "POST" : "PRE");
-	orderLabel->setJustificationType (juce::Justification::centredLeft);
-	applyLabelTextColour (*orderLabel, scheme.text);
-	orderLabel->setFont (f);
-	orderLabel->setInterceptsMouseClicks (true, false);
-	bodyContent->addAndMakeVisible (orderLabel);
-
-	aw->addTextEditor ("thresh", juce::String (currentThresh, 1), juce::String());
-	aw->addTextEditor ("ratio", formatExpRatioDisplay (currentRatio), juce::String());
-	aw->addTextEditor ("knee", juce::String (currentKnee, 1), juce::String());
-	aw->addTextEditor ("atk", formatExpTimeMsForPromptValue (currentAtk), juce::String());
-	aw->addTextEditor ("rel", formatExpTimeMsForPromptValue (currentRel), juce::String());
-	aw->addTextEditor ("scGain", juce::String (currentScGain, 1), juce::String());
-	aw->addTextEditor ("scHp", formatScFilterPromptFrequencyValue (currentScHp), juce::String());
-	aw->addTextEditor ("scLp", formatScFilterPromptFrequencyValue (currentScLp), juce::String());
-
-	for (auto* edId : { "thresh", "ratio", "knee", "atk", "rel", "scGain", "scHp", "scLp" })
-		if (auto* te = aw->getTextEditor (edId))
-			bodyContent->addChildComponent (te);
-
-	ResetLabel* ratioSuffix = nullptr; juce::Label* ratioUnit = nullptr;
-	ResetLabel* threshSuffix = nullptr; juce::Label* threshUnit = nullptr;
-	ResetLabel* kneeSuffix = nullptr; juce::Label* kneeUnit = nullptr;
-	ResetLabel* atkSuffix = nullptr; juce::Label* atkUnit = nullptr;
-	ResetLabel* relSuffix = nullptr; juce::Label* relUnit = nullptr;
-	ResetLabel* scGainSuffix = nullptr; juce::Label* scGainUnit = nullptr;
-
-	auto setupField = [&] (const char* editorId, const juce::String& suffixText,
-	                       const juce::String& unitText,
-	                       ResetLabel*& suffixOut, juce::Label*& unitOut)
-	{
-		if (auto* te = aw->getTextEditor (editorId))
-		{
-			te->setFont (f);
-			te->applyFontToAllText (f);
-			const juce::String id (editorId);
-			const int maxChars = (id == "thresh" ? 5
-			                    : id == "ratio"  ? 4
-			                    : id == "knee"   ? 4
-			                    : id == "atk"    ? 6
-			                    : id == "scGain" ? 6
-			                                       : 7);
-			const juce::String allowed = (id == "thresh" || id == "scGain") ? "0123456789.-"
-			                                                                : "0123456789.";
-			te->setInputRestrictions (maxChars, allowed);
-			auto r = te->getBounds();
-			r.setHeight ((int) (f.getHeight() * kPromptEditorHeightScale) + kPromptEditorHeightPadPx);
-			te->setBounds (r);
-			te->setVisible (true);
-
-			suffixOut = new ResetLabel();
-			suffixOut->setText (suffixText, juce::dontSendNotification);
-			suffixOut->setJustificationType (juce::Justification::centredRight);
-			applyLabelTextColour (*suffixOut, scheme.text);
-			suffixOut->setBorderSize (juce::BorderSize<int> (0));
-			suffixOut->setFont (f);
-			bodyContent->addAndMakeVisible (suffixOut);
-
-			unitOut = new juce::Label ("", unitText);
-			unitOut->setJustificationType (juce::Justification::centredLeft);
-			applyLabelTextColour (*unitOut, scheme.text);
-			unitOut->setBorderSize (juce::BorderSize<int> (0));
-			unitOut->setFont (f);
-			bodyContent->addAndMakeVisible (unitOut);
-		}
-	};
-
-	setupField ("thresh", "THR", "dB", threshSuffix, threshUnit);
-	setupField ("ratio", "RATIO 1", ":", ratioSuffix, ratioUnit);
-	setupField ("knee", "KNEE", "dB", kneeSuffix, kneeUnit);
-	setupField ("atk", "ATK", "ms", atkSuffix, atkUnit);
-	setupField ("rel", "REL", "ms", relSuffix, relUnit);
-	setupField ("scGain", "GAIN", "dB", scGainSuffix, scGainUnit);
-
-	for (auto* editorId : { "scHp", "scLp" })
-	{
-		if (auto* te = aw->getTextEditor (editorId))
-		{
-			te->setFont (f);
-			te->applyFontToAllText (f);
-			auto r = te->getBounds();
-			r.setHeight ((int) (f.getHeight() * kPromptEditorHeightScale) + kPromptEditorHeightPadPx);
-			te->setBounds (r);
-			te->setVisible (true);
-		}
-	}
-
-	auto* sidechainLabel = new juce::Label ("", "SIDECHAIN");
-	sidechainLabel->setJustificationType (juce::Justification::centred);
-	applyLabelTextColour (*sidechainLabel, scheme.text);
-	sidechainLabel->setBorderSize (juce::BorderSize<int> (0));
-	sidechainLabel->setFont (f);
-	bodyContent->addAndMakeVisible (sidechainLabel);
-
-	auto* scFilterLabel = new juce::Label ("", "FILTER");
-	scFilterLabel->setJustificationType (juce::Justification::centred);
-	applyLabelTextColour (*scFilterLabel, scheme.text);
-	scFilterLabel->setBorderSize (juce::BorderSize<int> (0));
-	scFilterLabel->setFont (f);
-	bodyContent->addAndMakeVisible (scFilterLabel);
-
-	auto* scHpToggle = new PromptToggleButton ("");
-	scHpToggle->setToggleState (currentScHpOn, juce::dontSendNotification);
-	scHpToggle->setLookAndFeel (&lnf);
-	bodyContent->addAndMakeVisible (scHpToggle);
-
-	auto* scLpToggle = new PromptToggleButton ("");
-	scLpToggle->setToggleState (currentScLpOn, juce::dontSendNotification);
-	scLpToggle->setLookAndFeel (&lnf);
-	bodyContent->addAndMakeVisible (scLpToggle);
-
-	auto makePromptLabel = [&] (const juce::String& text, juce::Justification justification)
-	{
-		auto* label = new juce::Label ("", text);
-		label->setJustificationType (justification);
-		applyLabelTextColour (*label, scheme.text);
-		label->setBorderSize (juce::BorderSize<int> (0));
-		label->setFont (f);
-		bodyContent->addAndMakeVisible (label);
-		return label;
-	};
-
-	auto* scHpNameLabel = makePromptLabel ("HP", juce::Justification::centredLeft);
-	auto* scLpNameLabel = makePromptLabel ("LP", juce::Justification::centredLeft);
-	auto* scHpUnitLabel = makePromptLabel ("Hz", juce::Justification::centredLeft);
-	auto* scLpUnitLabel = makePromptLabel ("Hz", juce::Justification::centredLeft);
-	auto* scHpSlopeLabel = makePromptLabel (filterSlopeToText (currentScHpSlope), juce::Justification::centredRight);
-	auto* scLpSlopeLabel = makePromptLabel (filterSlopeToText (currentScLpSlope), juce::Justification::centredRight);
-	scHpUnitLabel->setMinimumHorizontalScale (1.0f);
-	scLpUnitLabel->setMinimumHorizontalScale (1.0f);
-	scHpNameLabel->setInterceptsMouseClicks (true, false);
-	scLpNameLabel->setInterceptsMouseClicks (true, false);
-	scHpSlopeLabel->setInterceptsMouseClicks (true, false);
-	scLpSlopeLabel->setInterceptsMouseClicks (true, false);
-
-	const float threshNorm = (currentThresh - CABTRAudioProcessor::kExpThreshMin)
-	                       / (CABTRAudioProcessor::kExpThreshMax - CABTRAudioProcessor::kExpThreshMin);
-	const float ratioNorm = expRatioDisplayToNorm (currentRatio);
-	const float kneeNorm = (currentKnee - CABTRAudioProcessor::kExpKneeMin)
-	                     / (CABTRAudioProcessor::kExpKneeMax - CABTRAudioProcessor::kExpKneeMin);
-
-	auto atkNormRange = juce::NormalisableRange<float> (CABTRAudioProcessor::kExpAtkMin, CABTRAudioProcessor::kExpAtkMax, 0.01f, 0.3f);
-	auto relNormRange = juce::NormalisableRange<float> (CABTRAudioProcessor::kExpRelMin, CABTRAudioProcessor::kExpRelMax, 0.01f, 0.3f);
-	const float atkNorm = atkNormRange.convertTo0to1 (currentAtk);
-	const float relNorm = relNormRange.convertTo0to1 (currentRel);
-	auto scGainNormRange = juce::NormalisableRange<float> (CABTRAudioProcessor::kExpScGainMin,
-	                                                       CABTRAudioProcessor::kExpScGainMax,
-	                                                       0.0f,
-	                                                       CABTRAudioProcessor::kGainSkew);
-
-	auto freqToNorm = [] (float freq) -> float
-	{
-		constexpr float minF = CABTRAudioProcessor::kExpScFreqMin;
-		constexpr float maxF = CABTRAudioProcessor::kExpScFreqMax;
-		return std::log2 (juce::jlimit (minF, maxF, freq) / minF) / std::log2 (maxF / minF);
-	};
-
-	auto normToFreq = [] (float n) -> float
-	{
-		constexpr float minF = CABTRAudioProcessor::kExpScFreqMin;
-		constexpr float maxF = CABTRAudioProcessor::kExpScFreqMax;
-		return minF * std::pow (2.0f, juce::jlimit (0.0f, 1.0f, n) * std::log2 (maxF / minF));
-	};
-
-	const float scHpNorm = freqToNorm (currentScHp);
-	const float scLpNorm = freqToNorm (currentScLp);
-	const float scGainNorm = scGainNormRange.convertTo0to1 (currentScGain);
-	auto scHpSlopeState = std::make_shared<int> (currentScHpSlope);
-	auto scLpSlopeState = std::make_shared<int> (currentScLpSlope);
-
-	auto* threshBar = new PromptBar (scheme, threshNorm, 1.0f);
-	auto* ratioBar = new PromptBar (scheme, ratioNorm, expRatioDisplayToNorm (CABTRAudioProcessor::kExpRatioDefault));
-	auto* kneeBar = new PromptBar (scheme, kneeNorm, 0.0f);
-	auto* atkBar = new PromptBar (scheme, atkNorm, atkNormRange.convertTo0to1 (CABTRAudioProcessor::kExpAtkDefault));
-	auto* relBar = new PromptBar (scheme, relNorm, relNormRange.convertTo0to1 (CABTRAudioProcessor::kExpRelDefault));
-	auto* scGainBar = new PromptBar (scheme, scGainNorm, scGainNormRange.convertTo0to1 (CABTRAudioProcessor::kExpScGainDefault));
-	auto* scHpBar = new PromptBar (scheme, scHpNorm, freqToNorm (CABTRAudioProcessor::kExpScHpDefault));
-	auto* scLpBar = new PromptBar (scheme, scLpNorm, freqToNorm (CABTRAudioProcessor::kExpScLpDefault));
-	bodyContent->addAndMakeVisible (threshBar);
-	bodyContent->addAndMakeVisible (ratioBar);
-	bodyContent->addAndMakeVisible (kneeBar);
-	bodyContent->addAndMakeVisible (atkBar);
-	bodyContent->addAndMakeVisible (relBar);
-	bodyContent->addAndMakeVisible (scGainBar);
-	bodyContent->addAndMakeVisible (scHpBar);
-	bodyContent->addAndMakeVisible (scLpBar);
-
-	if (threshSuffix != nullptr) threshSuffix->pairedBar = threshBar;
-	if (ratioSuffix != nullptr) ratioSuffix->pairedBar = ratioBar;
-	if (kneeSuffix != nullptr) kneeSuffix->pairedBar = kneeBar;
-	if (atkSuffix != nullptr) atkSuffix->pairedBar = atkBar;
-	if (relSuffix != nullptr) relSuffix->pairedBar = relBar;
-	if (scGainSuffix != nullptr) scGainSuffix->pairedBar = scGainBar;
-
-	auto* viewport = new juce::Viewport();
-	viewport->setComponentID ("expViewport");
-	viewport->setViewedComponent (bodyContent, true);
-	viewport->setScrollBarsShown (true, false);
-	viewport->setScrollBarThickness (8);
-	viewport->setLookAndFeel (&lnf);
-	aw->addAndMakeVisible (viewport);
-
-	auto syncing = std::make_shared<bool> (false);
-
-	struct EnvPromptNumericSpec
-	{
-		bool allowNegative = false;
-		int maxIntegerDigits = 1;
-		int maxFractionDigits = 0;
-		float minValue = 0.0f;
-		float maxValue = 0.0f;
-		int formatDecimals = 0;
-	};
-
-	const EnvPromptNumericSpec threshSpec { true, 2, 1, CABTRAudioProcessor::kExpThreshMin, CABTRAudioProcessor::kExpThreshMax, 1 };
-	const EnvPromptNumericSpec ratioSpec { false, 2, 1, CABTRAudioProcessor::kExpRatioMin, CABTRAudioProcessor::kExpRatioMax, 1 };
-	const EnvPromptNumericSpec kneeSpec { false, 2, 1, CABTRAudioProcessor::kExpKneeMin, CABTRAudioProcessor::kExpKneeMax, 1 };
-	const EnvPromptNumericSpec atkSpec { false, 3, 2, CABTRAudioProcessor::kExpAtkMin, CABTRAudioProcessor::kExpAtkMax, 2 };
-	const EnvPromptNumericSpec relSpec { false, 4, 2, CABTRAudioProcessor::kExpRelMin, CABTRAudioProcessor::kExpRelMax, 2 };
-	const EnvPromptNumericSpec scGainSpec { true, 3, 1, CABTRAudioProcessor::kExpScGainMin, CABTRAudioProcessor::kExpScGainMax, 1 };
-
-	auto sanitiseEnvPromptText = [] (juce::String text, const EnvPromptNumericSpec& spec,
-	                                 bool& incompleteOut) -> juce::String
-	{
-		juce::String sign, integer, fraction;
-		bool sawDot = false;
-
-		for (int i = 0; i < text.length(); ++i)
-		{
-			const auto ch = text[i];
-			if (ch >= '0' && ch <= '9')
-			{
-				if (! sawDot)
-				{
-					if (integer.length() < spec.maxIntegerDigits)
-						integer += ch;
-				}
-				else if (fraction.length() < spec.maxFractionDigits)
-				{
-					fraction += ch;
-				}
-			}
-			else if (ch == '-' && spec.allowNegative && sign.isEmpty() && integer.isEmpty() && ! sawDot && fraction.isEmpty())
-			{
-				sign = "-";
-			}
-			else if (ch == '.' && ! sawDot && spec.maxFractionDigits > 0)
-			{
-				sawDot = true;
-			}
-		}
-
-		if (integer.isEmpty() && sawDot)
-			integer = "0";
-
-		juce::String out = sign + integer;
-		if (sawDot)
-			out += "." + fraction;
-
-		incompleteOut = (out.isEmpty() || out == "-" || out.endsWithChar ('.'));
-
-		return out;
-	};
-
-	auto parseEnvPromptValue = [sanitiseEnvPromptText] (juce::TextEditor* te,
-	                                                    const EnvPromptNumericSpec& spec,
-	                                                    float fallback) -> float
-	{
-		if (te == nullptr)
-			return fallback;
-
-		bool incomplete = false;
-		auto sanitised = sanitiseEnvPromptText (te->getText(), spec, incomplete);
-		if (sanitised.isEmpty() || sanitised == "-" || incomplete)
-			return fallback;
-
-		if (sanitised.endsWithChar ('.'))
-			sanitised = sanitised.dropLastCharacters (1);
-
-		if (sanitised.isEmpty() || sanitised == "-")
-			return fallback;
-
-		return juce::jlimit (spec.minValue, spec.maxValue, (float) sanitised.getDoubleValue());
-	};
-
-	auto* threshApvts = audioProcessor.getValueTreeState().getParameter (threshParamId);
-	auto* ratioApvts = audioProcessor.getValueTreeState().getParameter (ratioParamId);
-	auto* kneeApvts = audioProcessor.getValueTreeState().getParameter (kneeParamId);
-	auto* orderApvts = audioProcessor.getValueTreeState().getParameter (orderParamId);
-	auto* atkApvts = audioProcessor.getValueTreeState().getParameter (atkParamId);
-	auto* relApvts = audioProcessor.getValueTreeState().getParameter (relParamId);
-	auto* scHpApvts = audioProcessor.getValueTreeState().getParameter (scHpParamId);
-	auto* scLpApvts = audioProcessor.getValueTreeState().getParameter (scLpParamId);
-	auto* scHpOnApvts = audioProcessor.getValueTreeState().getParameter (scHpOnParamId);
-	auto* scLpOnApvts = audioProcessor.getValueTreeState().getParameter (scLpOnParamId);
-	auto* scHpSlopeApvts = audioProcessor.getValueTreeState().getParameter (scHpSlopeParamId);
-	auto* scLpSlopeApvts = audioProcessor.getValueTreeState().getParameter (scLpSlopeParamId);
-	auto* scGainApvts = audioProcessor.getValueTreeState().getParameter (scGainParamId);
-	auto layoutBodyFn = std::make_shared<std::function<void()>>();
-
-	auto orderState = std::make_shared<bool> (currentOrder);
-	struct OrderClickHandler : public juce::MouseListener
-	{
-		juce::Label* label = nullptr;
-		std::shared_ptr<bool> state;
-		juce::RangedAudioParameter* param = nullptr;
-		void mouseDown (const juce::MouseEvent& e) override
-		{
-			if (e.mods.isPopupMenu())
-				return;
-			*state = !(*state);
-			label->setText (*state ? "POST" : "PRE", juce::dontSendNotification);
-			if (param != nullptr) param->setValueNotifyingHost (*state ? 1.0f : 0.0f);
-		}
-	};
-	auto* orderHandler = new OrderClickHandler();
-	orderHandler->label = orderLabel;
-	orderHandler->state = orderState;
-	orderHandler->param = orderApvts;
-	orderLabel->addMouseListener (orderHandler, false);
-
-	struct ToggleLabelForwarder : public juce::MouseListener
-	{
-		juce::ToggleButton* toggle = nullptr;
-		void mouseDown (const juce::MouseEvent& e) override
-		{
-			if (! e.mods.isPopupMenu() && toggle != nullptr)
-			{
-				toggle->setToggleState (! toggle->getToggleState(), juce::dontSendNotification);
-				if (toggle->onClick)
-					toggle->onClick();
-			}
-		}
-	};
-
-	auto* scHpToggleHandler = new ToggleLabelForwarder();
-	scHpToggleHandler->toggle = scHpToggle;
-	scHpNameLabel->addMouseListener (scHpToggleHandler, false);
-
-	auto* scLpToggleHandler = new ToggleLabelForwarder();
-	scLpToggleHandler->toggle = scLpToggle;
-	scLpNameLabel->addMouseListener (scLpToggleHandler, false);
-
-	auto pushScToggle = [] (juce::RangedAudioParameter* param, bool enabled)
-	{
-		if (param != nullptr)
-			param->setValueNotifyingHost (enabled ? 1.0f : 0.0f);
-	};
-
-	scHpToggle->onClick = [scHpToggle, scHpOnApvts, pushScToggle] { pushScToggle (scHpOnApvts, scHpToggle->getToggleState()); };
-	scLpToggle->onClick = [scLpToggle, scLpOnApvts, pushScToggle] { pushScToggle (scLpOnApvts, scLpToggle->getToggleState()); };
-
-	struct SlopeClickHandler : public juce::MouseListener
-	{
-		std::shared_ptr<int> state;
-		juce::Label* label = nullptr;
-		juce::RangedAudioParameter* param = nullptr;
-		void mouseDown (const juce::MouseEvent& e) override
-		{
-			if (e.mods.isPopupMenu())
-				return;
-			*state = (*state + 1) % 3;
-			if (label != nullptr)
-				label->setText (filterSlopeToText (*state), juce::dontSendNotification);
-			if (param != nullptr)
-				param->setValueNotifyingHost (param->convertTo0to1 ((float) *state));
-		}
-	};
-
-	auto* scHpSlopeHandler = new SlopeClickHandler();
-	scHpSlopeHandler->state = scHpSlopeState;
-	scHpSlopeHandler->label = scHpSlopeLabel;
-	scHpSlopeHandler->param = scHpSlopeApvts;
-	scHpSlopeLabel->addMouseListener (scHpSlopeHandler, false);
-
-	auto* scLpSlopeHandler = new SlopeClickHandler();
-	scLpSlopeHandler->state = scLpSlopeState;
-	scLpSlopeHandler->label = scLpSlopeLabel;
-	scLpSlopeHandler->param = scLpSlopeApvts;
-	scLpSlopeLabel->addMouseListener (scLpSlopeHandler, false);
-
-	auto updateScFilterPromptPresentation = [formatScFilterPromptFrequencyValue] (juce::TextEditor* te,
-	                                                                              juce::Label* unitLabel,
-	                                                                              float freqHz,
-	                                                                              bool rewriteText)
-	{
-		if (te == nullptr || unitLabel == nullptr)
-			return;
-
-		const float clamped = juce::jlimit (CABTRAudioProcessor::kExpScFreqMin,
-		                                    CABTRAudioProcessor::kExpScFreqMax,
-		                                    freqHz);
-		const bool useKhz = clamped >= 1000.0f;
-		unitLabel->setText (useKhz ? "kHz" : "Hz", juce::dontSendNotification);
-		te->setInputFilter (new ScFilterUnitInputFilter (useKhz ? 20.0f : 20000.0f,
-		                                                 useKhz ? 4 : 5,
-		                                                 useKhz),
-		                    true);
-		if (rewriteText)
-			te->setText (formatScFilterPromptFrequencyValue (clamped), juce::dontSendNotification);
-	};
-
-	auto parseScFilterPromptFrequency = [] (juce::TextEditor* te, juce::Label* unitLabel, float fallbackHz)
-	{
-		if (te == nullptr || unitLabel == nullptr)
-			return juce::jlimit (CABTRAudioProcessor::kExpScFreqMin,
-			                     CABTRAudioProcessor::kExpScFreqMax,
-			                     fallbackHz);
-
-		const bool useKhz = unitLabel->getText() == "kHz";
-		const float raw = (float) te->getText().getFloatValue();
-		return juce::jlimit (CABTRAudioProcessor::kExpScFreqMin,
-		                     CABTRAudioProcessor::kExpScFreqMax,
-		                     raw * (useKhz ? 1000.0f : 1.0f));
-	};
-
-	ratioBar->onValueChanged = [aw, syncing, ratioApvts] (float v01)
-	{
-		if (*syncing) return;
-		*syncing = true;
-		const float ratio = expRatioNormToDisplay (v01);
-		if (auto* te = aw->getTextEditor ("ratio"))
-		{
-			te->setText (formatExpRatioDisplay (ratio), juce::sendNotification);
-			te->selectAll();
-		}
-		if (ratioApvts) ratioApvts->setValueNotifyingHost (ratioApvts->convertTo0to1 (ratio));
-		*syncing = false;
-	};
-
-	threshBar->onValueChanged = [aw, syncing, threshApvts] (float v01)
-	{
-		if (*syncing) return;
-		*syncing = true;
-		const float thresh = CABTRAudioProcessor::kExpThreshMin
-		                   + v01 * (CABTRAudioProcessor::kExpThreshMax - CABTRAudioProcessor::kExpThreshMin);
-		if (auto* te = aw->getTextEditor ("thresh"))
-		{
-			te->setText (juce::String (thresh, 1), juce::sendNotification);
-			te->selectAll();
-		}
-		if (threshApvts) threshApvts->setValueNotifyingHost (threshApvts->convertTo0to1 (thresh));
-		*syncing = false;
-	};
-
-	kneeBar->onValueChanged = [aw, syncing, kneeApvts] (float v01)
-	{
-		if (*syncing) return;
-		*syncing = true;
-		const float knee = CABTRAudioProcessor::kExpKneeMin
-		                 + v01 * (CABTRAudioProcessor::kExpKneeMax - CABTRAudioProcessor::kExpKneeMin);
-		if (auto* te = aw->getTextEditor ("knee"))
-		{
-			te->setText (juce::String (knee, 1), juce::sendNotification);
-			te->selectAll();
-		}
-		if (kneeApvts) kneeApvts->setValueNotifyingHost (kneeApvts->convertTo0to1 (knee));
-		*syncing = false;
-	};
-
-	atkBar->onValueChanged = [aw, syncing, atkApvts, atkNormRange] (float v01)
-	{
-		if (*syncing) return;
-		*syncing = true;
-		const float val = atkNormRange.convertFrom0to1 (v01);
-		if (auto* te = aw->getTextEditor ("atk"))
-		{
-			te->setText (formatExpTimeMsForPromptValue (val), juce::sendNotification);
-			te->selectAll();
-		}
-		if (atkApvts) atkApvts->setValueNotifyingHost (atkApvts->convertTo0to1 (val));
-		*syncing = false;
-	};
-
-	relBar->onValueChanged = [aw, syncing, relApvts, relNormRange] (float v01)
-	{
-		if (*syncing) return;
-		*syncing = true;
-		const float val = relNormRange.convertFrom0to1 (v01);
-		if (auto* te = aw->getTextEditor ("rel"))
-		{
-			te->setText (formatExpTimeMsForPromptValue (val), juce::sendNotification);
-			te->selectAll();
-		}
-		if (relApvts) relApvts->setValueNotifyingHost (relApvts->convertTo0to1 (val));
-		*syncing = false;
-	};
-
-	scHpBar->onValueChanged = [aw, syncing, scHpApvts, normToFreq, scHpBar, scLpBar,
-	                           layoutBodyFn,
-	                           scHpUnitLabel, updateScFilterPromptPresentation] (float v01) mutable
-	{
-		if (*syncing) return;
-		*syncing = true;
-		v01 = juce::jmin (v01, scLpBar->value);
-		scHpBar->value = v01;
-		scHpBar->repaint();
-		const float val = normToFreq (v01);
-		if (auto* te = aw->getTextEditor ("scHp"))
-		{
-			updateScFilterPromptPresentation (te, scHpUnitLabel, val, true);
-			te->selectAll();
-		}
-		if (scHpApvts) scHpApvts->setValueNotifyingHost (scHpApvts->convertTo0to1 (val));
-		*syncing = false;
-		if (*layoutBodyFn)
-			(*layoutBodyFn)();
-	};
-
-	scLpBar->onValueChanged = [aw, syncing, scLpApvts, normToFreq, scHpBar, scLpBar,
-	                           layoutBodyFn,
-	                           scLpUnitLabel, updateScFilterPromptPresentation] (float v01) mutable
-	{
-		if (*syncing) return;
-		*syncing = true;
-		v01 = juce::jmax (v01, scHpBar->value);
-		scLpBar->value = v01;
-		scLpBar->repaint();
-		const float val = normToFreq (v01);
-		if (auto* te = aw->getTextEditor ("scLp"))
-		{
-			updateScFilterPromptPresentation (te, scLpUnitLabel, val, true);
-			te->selectAll();
-		}
-		if (scLpApvts) scLpApvts->setValueNotifyingHost (scLpApvts->convertTo0to1 (val));
-		*syncing = false;
-		if (*layoutBodyFn)
-			(*layoutBodyFn)();
-	};
-
-	scGainBar->onValueChanged = [aw, syncing, scGainApvts, scGainNormRange] (float v01)
-	{
-		if (*syncing) return;
-		*syncing = true;
-		const float val = scGainNormRange.convertFrom0to1 (v01);
-		if (auto* te = aw->getTextEditor ("scGain"))
-		{
-			te->setText (juce::String (val, 1), juce::sendNotification);
-			te->selectAll();
-		}
-		if (scGainApvts) scGainApvts->setValueNotifyingHost (scGainApvts->convertTo0to1 (val));
-		*syncing = false;
-	};
-
-	auto layoutBody = [aw, viewport, bodyContent,
-	                   orderLegend, orderLabel,
-	                   sidechainLabel, scFilterLabel,
-	                   scHpToggle, scLpToggle,
-	                   scHpNameLabel, scLpNameLabel,
-	                   scHpUnitLabel, scLpUnitLabel,
-	                   scHpSlopeLabel, scLpSlopeLabel,
-	                   threshSuffix, ratioSuffix, kneeSuffix, atkSuffix, relSuffix, scGainSuffix,
-	                   threshUnit, ratioUnit, kneeUnit, atkUnit, relUnit, scGainUnit,
-	                   threshBar, ratioBar, kneeBar, atkBar, relBar, scGainBar, scHpBar, scLpBar] ()
-	{
-		auto* threshTe = aw->getTextEditor ("thresh");
-		auto* ratioTe = aw->getTextEditor ("ratio");
-		auto* kneeTe = aw->getTextEditor ("knee");
-		auto* atkTe = aw->getTextEditor ("atk");
-		auto* relTe = aw->getTextEditor ("rel");
-		auto* scGainTe = aw->getTextEditor ("scGain");
-		auto* scHpTe = aw->getTextEditor ("scHp");
-		auto* scLpTe = aw->getTextEditor ("scLp");
-		if (! threshTe || ! ratioTe || ! kneeTe || ! atkTe || ! relTe || ! scGainTe || ! scHpTe || ! scLpTe) return;
-
-		layoutAlertWindowButtons (*aw);
-		const int vpTop = kPromptBodyTopPad;
-		const int vpBot = getAlertButtonsTop (*aw) - kPromptBodyBottomPad;
-		const int vpH = juce::jmax (40, vpBot - vpTop);
-		const int vpX = kPromptInnerMargin;
-		const int vpW = juce::jmax (60, aw->getWidth() - kPromptInnerMargin * 2);
-		viewport->setBounds (vpX, vpTop, vpW, vpH);
-
-		const int rowH = threshTe->getHeight();
-		const int barH = juce::jmax (8, rowH / 3);
-		const int barGap = juce::jmax (2, rowH / 8);
-		const int rowTotal = rowH + barGap + barH;
-		const int gap = juce::jmax (3, rowH / 5);
-		constexpr int kBodyInsetX = 5;
-		const int contentW = vpW;
-		const int scrollReserve = viewport->getScrollBarThickness() + 8;
-		const int contentLeft = kBodyInsetX;
-		const int contentRight = juce::jmax (contentLeft + 40, contentW - kBodyInsetX - scrollReserve);
-		const int innerW = juce::jmax (40, contentRight - contentLeft);
-		const auto& font = ratioTe->getFont();
-		const int spaceW = juce::jmax (2, stringWidth (font, " "));
-
-		const int barX = contentLeft;
-		const int barW = innerW;
-		const juce::Font scSideFont (juce::FontOptions (24.0f).withStyle ("Bold"));
-		const int scRowH = scHpTe->getHeight();
-		const int scBarH = juce::jmax (10, scRowH / 2);
-		const int scBarGap = juce::jmax (2, scRowH / 6);
-		const int scRowTotal = scRowH + scBarGap + scBarH;
-		const int threshEditorW = juce::jlimit (24, 160, juce::jmax (stringWidth (font, juce::String (CABTRAudioProcessor::kExpThreshMin, 1)),
-		                                                             stringWidth (font, juce::String (CABTRAudioProcessor::kExpThreshMax, 1))) + 16);
-		const int ratioEditorW = juce::jlimit (36, 180, juce::jmax (stringWidth (font, formatExpRatioDisplay (CABTRAudioProcessor::kExpRatioMin)),
-		                                                            stringWidth (font, formatExpRatioDisplay (CABTRAudioProcessor::kExpRatioMax))) + 24);
-		const int kneeEditorW = juce::jlimit (24, 160, stringWidth (font, juce::String (CABTRAudioProcessor::kExpKneeMax, 1)) + 16);
-		const int atkEditorW = juce::jlimit (24, 160, juce::jmax (stringWidth (font, juce::String (CABTRAudioProcessor::kExpAtkMin, 2)),
-		                                                          stringWidth (font, juce::String (CABTRAudioProcessor::kExpAtkMax, 2))) + 16);
-		const int relEditorW = juce::jlimit (24, 160, juce::jmax (stringWidth (font, juce::String (CABTRAudioProcessor::kExpRelMin, 2)),
-		                                                          stringWidth (font, juce::String (CABTRAudioProcessor::kExpRelMax, 2))) + 16);
-		const int scGainEditorW = juce::jlimit (24, 160, juce::jmax (stringWidth (font, juce::String (CABTRAudioProcessor::kExpScGainMin, 1)),
-		                                                             stringWidth (font, juce::String (CABTRAudioProcessor::kExpScGainMax, 1))) + 16);
-		const int labelGap = juce::jmax (spaceW, 12);
-		const int unitGapPx = juce::jmax (spaceW, 12);
-
-		int y = 0;
-
-		{
-			const int legendW = stringWidth (font, "ORDER:") + 4;
-			const int valueW = stringWidth (font, "POST") + 8;
-			const int pairW = legendW + spaceW + valueW;
-			const int pairX = contentLeft + juce::jmax (0, (innerW - pairW) / 2);
-			orderLegend->setBounds (pairX, y, legendW, rowH);
-			orderLabel->setBounds (pairX + legendW + spaceW, y, valueW, rowH);
-		}
-		y += rowH + gap;
-
-		auto placeRow = [&] (juce::TextEditor* te, juce::Label* suffix,
-		                     juce::Label* unitLabel, PromptBar* bar, int rowY, int editorW)
-		{
-			if (! te || ! suffix || ! bar) return;
-
-			const int textW = juce::jmax (1, stringWidth (font, te->getText()));
-			editorW = juce::jlimit (24, editorW, textW + 16);
-			const int labelW = stringWidth (suffix->getFont(), suffix->getText()) + 2;
-			const int unitW = (unitLabel != nullptr) ? stringWidth (unitLabel->getFont(), unitLabel->getText()) + 2 : 0;
-			const bool isRatioRow = (te == ratioTe && unitLabel == ratioUnit);
-			const bool isExpTimeRow = (te == atkTe || te == relTe) && unitLabel != nullptr;
-
-			if (isRatioRow)
-			{
-				const int ratioGap = juce::jmax (2, spaceW / 2);
-				const int groupW = labelW + ratioGap + unitW + ratioGap + editorW;
-				const int blockLeft = contentLeft + juce::jmax (0, (innerW - groupW) / 2);
-				const int colonX = blockLeft + labelW + ratioGap;
-				const int teX = colonX + unitW + ratioGap;
-
-				suffix->setBounds (blockLeft, rowY, labelW, rowH);
-
-				if (unitLabel != nullptr)
-				{
-					unitLabel->setJustificationType (juce::Justification::centred);
-					unitLabel->setBounds (colonX, rowY, unitW, rowH);
-				}
-
-				te->setBounds (teX, rowY, editorW, rowH);
-			}
-			else
-			{
-				const int valuePad = isExpTimeRow ? 10 : 16;
-				const int valueGap = isExpTimeRow ? 1 : unitGapPx;
-				editorW = juce::jlimit (24, editorW, textW + valuePad);
-				const int maxFittedEditorW = juce::jmax (24, innerW - labelW - labelGap - (unitLabel != nullptr ? valueGap + unitW : 0));
-				editorW = juce::jmin (editorW, maxFittedEditorW);
-				const int groupW = labelW + labelGap + editorW + (unitLabel != nullptr ? valueGap + unitW : 0);
-				const int blockLeft = contentLeft + juce::jmax (0, (innerW - groupW) / 2);
-
-				suffix->setBounds (blockLeft, rowY, labelW, rowH);
-				const int teX = blockLeft + labelW + labelGap;
-				te->setBounds (teX, rowY, editorW, rowH);
-
-				if (unitLabel != nullptr)
-				{
-					unitLabel->setJustificationType (juce::Justification::centredLeft);
-					unitLabel->setBounds (teX + editorW + valueGap, rowY, unitW, rowH);
-				}
-			}
-
-			bar->setBounds (barX, rowY + rowH + barGap, barW, barH);
-		};
-
-		auto placeScFilterRow = [&] (juce::ToggleButton* toggle,
-		                             juce::Label* name,
-		                             juce::TextEditor* te,
-		                             juce::Label* unit,
-		                             juce::Label* slope,
-		                             PromptBar* bar,
-		                             int rowY) -> int
-		{
-			constexpr int toggleSide = 26;
-			constexpr int toggleVisualInsetLeft = 2;
-			constexpr int tglGap = 4;
-			const int toggleVisualSide = juce::jlimit (14,
-			                                           juce::jmax (14, toggleSide - 2),
-			                                           (int) std::lround ((double) toggleSide * 0.65));
-			const int labelOffset = toggleVisualInsetLeft + toggleVisualSide + tglGap;
-
-			name->setFont (scSideFont);
-			unit->setFont (te->getFont());
-			slope->setFont (scSideFont);
-
-			toggle->setBounds (barX, rowY + (scRowH - toggleSide) / 2, toggleSide, toggleSide);
-
-			const int nameX = barX + labelOffset;
-			const int nameW = stringWidth (scSideFont, "LP") + 2;
-			name->setBounds (nameX, rowY, nameW, scRowH);
-
-			const int slopeW = stringWidth (scSideFont, "24dB") + 4;
-			const int slopeX = contentRight - slopeW;
-			slope->setBounds (slopeX, rowY, slopeW, scRowH);
-
-			const int kNameToValueGap = juce::jmax (spaceW, 4);
-			const int midL = nameX + nameW + kNameToValueGap;
-			const int kSlopeGap = juce::jmax (spaceW, 4);
-			const int midR = slopeX - kSlopeGap;
-			const int midW = midR - midL;
-
-			te->setJustification (juce::Justification::centred);
-			const int unitTextW = stringWidth (unit->getFont(), unit->getText());
-			const int unitW = stringWidth (unit->getFont(), "kHz") + 8;
-			constexpr int kEditorPad = 6;
-			constexpr int hzGap = 1;
-			const int textW = juce::jmax (1, stringWidth (te->getFont(), te->getText()));
-			const int editorW = juce::jmax (28, textW + kEditorPad * 2);
-			const int visualW = textW + hzGap + unitTextW;
-			const int blockLeft = midL + juce::jmax (0, (midW - visualW) / 2);
-			const int groupX = blockLeft - ((editorW - textW) / 2);
-
-			te->setBounds (groupX, rowY, editorW, scRowH);
-			unit->setBounds (blockLeft + textW + hzGap, rowY, unitW, scRowH);
-			bar->setBounds (barX, rowY + scRowH + scBarGap, barW, scBarH);
-
-			return scRowTotal;
-		};
-
-		placeRow (threshTe, threshSuffix, threshUnit, threshBar, y, threshEditorW);
-		y += rowTotal + gap;
-		placeRow (ratioTe, ratioSuffix, ratioUnit, ratioBar, y, ratioEditorW);
-		y += rowTotal + gap;
-		placeRow (kneeTe, kneeSuffix, kneeUnit, kneeBar, y, kneeEditorW);
-		y += rowTotal + gap;
-		placeRow (atkTe, atkSuffix, atkUnit, atkBar, y, atkEditorW);
-		y += rowTotal + gap;
-		placeRow (relTe, relSuffix, relUnit, relBar, y, relEditorW);
-		y += rowTotal + juce::jmax (gap, rowH / 2);
-
-		sidechainLabel->setBounds (contentLeft, y, innerW, rowH);
-		y += rowH + gap;
-
-		placeRow (scGainTe, scGainSuffix, scGainUnit, scGainBar, y, scGainEditorW);
-		y += rowTotal + gap;
-
-		scFilterLabel->setBounds (contentLeft, y, innerW, rowH);
-		y += rowH + gap;
-
-		y += placeScFilterRow (scHpToggle, scHpNameLabel, scHpTe, scHpUnitLabel, scHpSlopeLabel, scHpBar, y);
-		y += gap;
-		y += placeScFilterRow (scLpToggle, scLpNameLabel, scLpTe, scLpUnitLabel, scLpSlopeLabel, scLpBar, y);
-		y += juce::jmax (gap * 2, rowH / 2);
-
-		bodyContent->setSize (contentW, y);
-	};
-	*layoutBodyFn = layoutBody;
-
-	auto textToBarRatio = [syncing, ratioApvts] (float raw, PromptBar* bar)
-	{
-		if (*syncing || ! bar) return;
-		const float internalRatio = expRatioDisplayToInternal (raw);
-		bar->value = expRatioDisplayToNorm (internalRatio);
-		if (ratioApvts) ratioApvts->setValueNotifyingHost (ratioApvts->convertTo0to1 (internalRatio));
-		bar->repaint();
-	};
-
-	auto textToBarThresh = [syncing, threshApvts] (float raw, PromptBar* bar)
-	{
-		if (*syncing || ! bar) return;
-		bar->value = (raw - CABTRAudioProcessor::kExpThreshMin) / (CABTRAudioProcessor::kExpThreshMax - CABTRAudioProcessor::kExpThreshMin);
-		if (threshApvts) threshApvts->setValueNotifyingHost (threshApvts->convertTo0to1 (raw));
-		bar->repaint();
-	};
-
-	auto textToBarKnee = [syncing, kneeApvts] (float raw, PromptBar* bar)
-	{
-		if (*syncing || ! bar) return;
-		bar->value = (raw - CABTRAudioProcessor::kExpKneeMin) / (CABTRAudioProcessor::kExpKneeMax - CABTRAudioProcessor::kExpKneeMin);
-		if (kneeApvts) kneeApvts->setValueNotifyingHost (kneeApvts->convertTo0to1 (raw));
-		bar->repaint();
-	};
-
-	auto textToBarAtk = [syncing, atkApvts, atkNormRange] (float raw, PromptBar* bar)
-	{
-		if (*syncing || ! bar) return;
-		bar->value = atkNormRange.convertTo0to1 (raw);
-		if (atkApvts) atkApvts->setValueNotifyingHost (atkApvts->convertTo0to1 (raw));
-		bar->repaint();
-	};
-
-	auto textToBarRel = [syncing, relApvts, relNormRange] (float raw, PromptBar* bar)
-	{
-		if (*syncing || ! bar) return;
-		bar->value = relNormRange.convertTo0to1 (raw);
-		if (relApvts) relApvts->setValueNotifyingHost (relApvts->convertTo0to1 (raw));
-		bar->repaint();
-	};
-
-	auto textToBarScGain = [syncing, scGainApvts, scGainNormRange] (float raw, PromptBar* bar)
-	{
-		if (*syncing || ! bar) return;
-		bar->value = scGainNormRange.convertTo0to1 (raw);
-		if (scGainApvts) scGainApvts->setValueNotifyingHost (scGainApvts->convertTo0to1 (raw));
-		bar->repaint();
-	};
-
-	if (auto* te = aw->getTextEditor ("scHp"))
-		updateScFilterPromptPresentation (te, scHpUnitLabel, currentScHp, true);
-	if (auto* te = aw->getTextEditor ("scLp"))
-		updateScFilterPromptPresentation (te, scLpUnitLabel, currentScLp, true);
-
-	auto handleEnvPromptText = [syncing, layoutBody, sanitiseEnvPromptText]
-		(juce::TextEditor* te, PromptBar* bar, const EnvPromptNumericSpec& spec, auto&& pushValue) mutable
-	{
-		if (*syncing || te == nullptr || bar == nullptr)
-			return;
-
-		const auto original = te->getText();
-		bool incomplete = false;
-		const auto sanitised = sanitiseEnvPromptText (original, spec, incomplete);
-		if (sanitised != original)
-		{
-			*syncing = true;
-			te->setText (sanitised, juce::dontSendNotification);
-			*syncing = false;
-		}
-
-		auto parseText = sanitised;
-		if (parseText.endsWithChar ('.'))
-			parseText = parseText.dropLastCharacters (1);
-
-		if (! incomplete && parseText.isNotEmpty() && parseText != "-")
-		{
-			const float raw = (float) parseText.getDoubleValue();
-			if (raw >= spec.minValue && raw <= spec.maxValue)
-				pushValue (raw, bar);
-		}
-
-		layoutBody();
-	};
-
-	auto handleScFreqText = [syncing, layoutBody, parseScFilterPromptFrequency,
-	                         updateScFilterPromptPresentation, freqToNorm,
-	                         scHpUnitLabel, scLpUnitLabel, scHpApvts, scLpApvts,
-	                         aw, scHpBar, scLpBar] (bool isHp) mutable
-	{
-		auto* te = aw->getTextEditor (isHp ? "scHp" : "scLp");
-		auto* otherTe = aw->getTextEditor (isHp ? "scLp" : "scHp");
-		auto* bar = isHp ? scHpBar : scLpBar;
-		if (*syncing || te == nullptr || bar == nullptr)
-			return;
-
-		*syncing = true;
-		auto* unitLabel = isHp ? scHpUnitLabel : scLpUnitLabel;
-		auto* otherUnit = isHp ? scLpUnitLabel : scHpUnitLabel;
-		const float fallback = isHp ? CABTRAudioProcessor::kExpScHpDefault : CABTRAudioProcessor::kExpScLpDefault;
-		const float otherFallback = isHp ? CABTRAudioProcessor::kExpScLpDefault : CABTRAudioProcessor::kExpScHpDefault;
-		float raw = parseScFilterPromptFrequency (te, unitLabel, fallback);
-		const float other = parseScFilterPromptFrequency (otherTe, otherUnit, otherFallback);
-		raw = isHp ? juce::jmin (raw, other) : juce::jmax (raw, other);
-		updateScFilterPromptPresentation (te, unitLabel, raw, true);
-		bar->value = freqToNorm (raw);
-		bar->repaint();
-		if (isHp)
-		{
-			if (scHpApvts) scHpApvts->setValueNotifyingHost (scHpApvts->convertTo0to1 (raw));
-		}
-		else
-		{
-			if (scLpApvts) scLpApvts->setValueNotifyingHost (scLpApvts->convertTo0to1 (raw));
-		}
-		*syncing = false;
-		layoutBody();
-	};
-
-	if (auto* te = aw->getTextEditor ("thresh"))
-		te->onTextChange = [te, threshBar, threshSpec, handleEnvPromptText, textToBarThresh] () mutable
-		{ handleEnvPromptText (te, threshBar, threshSpec, textToBarThresh); };
-	if (auto* te = aw->getTextEditor ("ratio"))
-		te->onTextChange = [te, ratioBar, ratioSpec, handleEnvPromptText, textToBarRatio] () mutable
-		{ handleEnvPromptText (te, ratioBar, ratioSpec, textToBarRatio); };
-	if (auto* te = aw->getTextEditor ("knee"))
-		te->onTextChange = [te, kneeBar, kneeSpec, handleEnvPromptText, textToBarKnee] () mutable
-		{ handleEnvPromptText (te, kneeBar, kneeSpec, textToBarKnee); };
-	if (auto* te = aw->getTextEditor ("atk"))
-		te->onTextChange = [te, atkBar, atkSpec, handleEnvPromptText, textToBarAtk] () mutable
-		{ handleEnvPromptText (te, atkBar, atkSpec, textToBarAtk); };
-	if (auto* te = aw->getTextEditor ("rel"))
-		te->onTextChange = [te, relBar, relSpec, handleEnvPromptText, textToBarRel] () mutable
-		{ handleEnvPromptText (te, relBar, relSpec, textToBarRel); };
-	if (auto* te = aw->getTextEditor ("scGain"))
-		te->onTextChange = [te, scGainBar, scGainSpec, handleEnvPromptText, textToBarScGain] () mutable
-		{ handleEnvPromptText (te, scGainBar, scGainSpec, textToBarScGain); };
-	if (auto* te = aw->getTextEditor ("scHp"))
-		te->onTextChange = [handleScFreqText] () mutable { handleScFreqText (true); };
-	if (auto* te = aw->getTextEditor ("scLp"))
-		te->onTextChange = [handleScFreqText] () mutable { handleScFreqText (false); };
-
-	aw->addButton ("OK", 1, juce::KeyPress (juce::KeyPress::returnKey));
-	aw->addButton ("CANCEL", 0, juce::KeyPress (juce::KeyPress::escapeKey));
-	aw->setEscapeKeyCancels (true);
-	applyPromptShellSize (*aw);
-	layoutBody();
-
-	const auto& kExpFont = kBoldFont40();
-	const juce::Font kExpFilterFont (juce::FontOptions (34.0f).withStyle ("Bold"));
-	preparePromptTextEditor (*aw, "thresh", scheme.bg, scheme.text, scheme.fg, kExpFont, false);
-	preparePromptTextEditor (*aw, "ratio", scheme.bg, scheme.text, scheme.fg, kExpFont, false);
-	preparePromptTextEditor (*aw, "knee", scheme.bg, scheme.text, scheme.fg, kExpFont, false);
-	preparePromptTextEditor (*aw, "atk", scheme.bg, scheme.text, scheme.fg, kExpFont, false);
-	preparePromptTextEditor (*aw, "rel", scheme.bg, scheme.text, scheme.fg, kExpFont, false);
-	preparePromptTextEditor (*aw, "scGain", scheme.bg, scheme.text, scheme.fg, kExpFont, false);
-	preparePromptTextEditor (*aw, "scHp", scheme.bg, scheme.text, scheme.fg, kExpFilterFont, false);
-	preparePromptTextEditor (*aw, "scLp", scheme.bg, scheme.text, scheme.fg, kExpFilterFont, false);
-	if (auto* te = aw->getTextEditor ("scHp"))
-		updateScFilterPromptPresentation (te, scHpUnitLabel, currentScHp, true);
-	if (auto* te = aw->getTextEditor ("scLp"))
-		updateScFilterPromptPresentation (te, scLpUnitLabel, currentScLp, true);
-	layoutBody();
-
-	styleAlertButtons (*aw, lnf);
-
-	juce::Component::SafePointer<CABTRAudioProcessorEditor> safeThis (this);
-
-	if (safeThis != nullptr)
-	{
-		fitAlertWindowToEditor (*aw, safeThis.getComponent(), [layoutBody] (juce::AlertWindow& a)
-		{
-			juce::ignoreUnused (a);
-			layoutBody();
-		});
-
-		embedAlertWindowInOverlay (safeThis.getComponent(), aw);
-	}
-	else
-	{
-		aw->centreAroundComponent (this, aw->getWidth(), aw->getHeight());
-		bringPromptWindowToFront (*aw);
-	}
-
-	{
-		preparePromptTextEditor (*aw, "thresh", scheme.bg, scheme.text, scheme.fg, kExpFont, false);
-		preparePromptTextEditor (*aw, "ratio", scheme.bg, scheme.text, scheme.fg, kExpFont, false);
-		preparePromptTextEditor (*aw, "knee", scheme.bg, scheme.text, scheme.fg, kExpFont, false);
-		preparePromptTextEditor (*aw, "atk", scheme.bg, scheme.text, scheme.fg, kExpFont, false);
-		preparePromptTextEditor (*aw, "rel", scheme.bg, scheme.text, scheme.fg, kExpFont, false);
-		preparePromptTextEditor (*aw, "scGain", scheme.bg, scheme.text, scheme.fg, kExpFont, false);
-		preparePromptTextEditor (*aw, "scHp", scheme.bg, scheme.text, scheme.fg, kExpFilterFont, false);
-		preparePromptTextEditor (*aw, "scLp", scheme.bg, scheme.text, scheme.fg, kExpFilterFont, false);
-		layoutBody();
-
-		auto syncFonts = [&] (ResetLabel* suffix, juce::Label* unit, const char* edId)
-		{
-			if (suffix != nullptr)
-				if (auto* te = aw->getTextEditor (edId))
-				{
-					suffix->setFont (te->getFont());
-					if (unit != nullptr) unit->setFont (te->getFont());
-				}
-		};
-		syncFonts (threshSuffix, threshUnit, "thresh");
-		syncFonts (ratioSuffix, ratioUnit, "ratio");
-		syncFonts (kneeSuffix, kneeUnit, "knee");
-		syncFonts (atkSuffix, atkUnit, "atk");
-		syncFonts (relSuffix, relUnit, "rel");
-		syncFonts (scGainSuffix, scGainUnit, "scGain");
-		const juce::Font expTimeUnitFont (juce::FontOptions (28.0f).withStyle ("Bold"));
-		if (atkUnit != nullptr) atkUnit->setFont (expTimeUnitFont);
-		if (relUnit != nullptr) relUnit->setFont (expTimeUnitFont);
-		for (auto* label : { scFilterLabel })
-			if (label != nullptr)
-				label->setFont (kExpFont);
-		for (auto* label : { scHpNameLabel, scLpNameLabel, scHpSlopeLabel, scLpSlopeLabel })
-			if (label != nullptr)
-				label->setFont (juce::Font (juce::FontOptions (24.0f).withStyle ("Bold")));
-		for (auto* label : { scHpUnitLabel, scLpUnitLabel })
-			if (label != nullptr)
-				label->setFont (kExpFilterFont);
-		layoutBody();
-
-		juce::Component::SafePointer<juce::AlertWindow> safeAw (aw);
-		juce::MessageManager::callAsync ([safeAw]()
-		{
-			if (safeAw == nullptr) return;
-			bringPromptWindowToFront (*safeAw);
-			safeAw->repaint();
-		});
-	}
-
-	aw->enterModalState (true,
-		juce::ModalCallbackFunction::create (
-			[safeThis, aw, orderState, threshBar, ratioBar, kneeBar, atkBar, relBar, scGainBar, scHpBar, scLpBar,
-			 scHpToggle, scLpToggle, scHpSlopeState, scLpSlopeState,
-			 parseEnvPromptValue, threshSpec, ratioSpec, kneeSpec, atkSpec, relSpec, scGainSpec, normToFreq,
-			 viewport, orderHandler, scHpToggleHandler, scLpToggleHandler, scHpSlopeHandler, scLpSlopeHandler,
-			 savedOrder = currentOrder, savedThresh = currentThresh, savedRatio = currentRatio, savedKnee = currentKnee,
-			 savedAtk = currentAtk, savedRel = currentRel, savedScHp = currentScHp, savedScLp = currentScLp,
-			 savedScHpOn = currentScHpOn, savedScLpOn = currentScLpOn,
-			 savedScHpSlope = currentScHpSlope, savedScLpSlope = currentScLpSlope,
-			 savedScGain = currentScGain,
-			 orderParamId, threshParamId, ratioParamId, kneeParamId, atkParamId, relParamId,
-			 scHpParamId, scLpParamId, scHpOnParamId, scLpOnParamId, scHpSlopeParamId, scLpSlopeParamId, scGainParamId,
-			 loaderIndex] (int result) mutable
-		{
-			std::unique_ptr<juce::AlertWindow> killer (aw);
-
-			if (safeThis != nullptr)
-				safeThis->setPromptOverlayActive (false);
-
-			if (safeThis == nullptr)
-			{
-				delete viewport;
-				delete orderHandler;
-				delete scHpToggleHandler;
-				delete scLpToggleHandler;
-				delete scHpSlopeHandler;
-				delete scLpSlopeHandler;
-				return;
-			}
-
-			if (result != 1)
-			{
-				auto& vts = safeThis->audioProcessor.getValueTreeState();
-				if (auto* p = vts.getParameter (orderParamId))
-					p->setValueNotifyingHost (savedOrder ? 1.0f : 0.0f);
-				if (auto* p = vts.getParameter (threshParamId))
-					p->setValueNotifyingHost (p->convertTo0to1 (savedThresh));
-				if (auto* p = vts.getParameter (ratioParamId))
-					p->setValueNotifyingHost (p->convertTo0to1 (savedRatio));
-				if (auto* p = vts.getParameter (kneeParamId))
-					p->setValueNotifyingHost (p->convertTo0to1 (savedKnee));
-				if (auto* p = vts.getParameter (atkParamId))
-					p->setValueNotifyingHost (p->convertTo0to1 (savedAtk));
-				if (auto* p = vts.getParameter (relParamId))
-					p->setValueNotifyingHost (p->convertTo0to1 (savedRel));
-				if (auto* p = vts.getParameter (scHpParamId))
-					p->setValueNotifyingHost (p->convertTo0to1 (savedScHp));
-				if (auto* p = vts.getParameter (scLpParamId))
-					p->setValueNotifyingHost (p->convertTo0to1 (savedScLp));
-				if (auto* p = vts.getParameter (scHpOnParamId))
-					p->setValueNotifyingHost (savedScHpOn ? 1.0f : 0.0f);
-				if (auto* p = vts.getParameter (scLpOnParamId))
-					p->setValueNotifyingHost (savedScLpOn ? 1.0f : 0.0f);
-				if (auto* p = vts.getParameter (scHpSlopeParamId))
-					p->setValueNotifyingHost (p->convertTo0to1 ((float) savedScHpSlope));
-				if (auto* p = vts.getParameter (scLpSlopeParamId))
-					p->setValueNotifyingHost (p->convertTo0to1 ((float) savedScLpSlope));
-				if (auto* p = vts.getParameter (scGainParamId))
-					p->setValueNotifyingHost (p->convertTo0to1 (savedScGain));
-			}
-			else
-			{
-				auto& vts = safeThis->audioProcessor.getValueTreeState();
-				const float newThresh = parseEnvPromptValue (aw->getTextEditor ("thresh"), threshSpec, savedThresh);
-				const float newRatio  = parseEnvPromptValue (aw->getTextEditor ("ratio"),  ratioSpec,  savedRatio);
-				const float newKnee   = parseEnvPromptValue (aw->getTextEditor ("knee"),   kneeSpec,   savedKnee);
-				const float newAtk    = parseEnvPromptValue (aw->getTextEditor ("atk"),    atkSpec,    savedAtk);
-				const float newRel    = parseEnvPromptValue (aw->getTextEditor ("rel"),    relSpec,    savedRel);
-				float newScHp         = (float) juce::roundToInt (normToFreq (scHpBar->value));
-				float newScLp         = (float) juce::roundToInt (normToFreq (scLpBar->value));
-				const bool newScHpOn  = scHpToggle->getToggleState();
-				const bool newScLpOn  = scLpToggle->getToggleState();
-				const int newScHpSlope = juce::jlimit (CABTRAudioProcessor::kFilterSlopeMin,
-				                                       CABTRAudioProcessor::kFilterSlopeMax,
-				                                       *scHpSlopeState);
-				const int newScLpSlope = juce::jlimit (CABTRAudioProcessor::kFilterSlopeMin,
-				                                       CABTRAudioProcessor::kFilterSlopeMax,
-				                                       *scLpSlopeState);
-				const float newScGain = parseEnvPromptValue (aw->getTextEditor ("scGain"), scGainSpec, savedScGain);
-				if (newScHp > newScLp)
-					std::swap (newScHp, newScLp);
-
-				if (auto* p = vts.getParameter (threshParamId))
-					p->setValueNotifyingHost (p->convertTo0to1 (newThresh));
-				if (auto* p = vts.getParameter (ratioParamId))
-					p->setValueNotifyingHost (p->convertTo0to1 (newRatio));
-				if (auto* p = vts.getParameter (kneeParamId))
-					p->setValueNotifyingHost (p->convertTo0to1 (newKnee));
-				if (auto* p = vts.getParameter (atkParamId))
-					p->setValueNotifyingHost (p->convertTo0to1 (newAtk));
-				if (auto* p = vts.getParameter (relParamId))
-					p->setValueNotifyingHost (p->convertTo0to1 (newRel));
-				if (auto* p = vts.getParameter (scHpParamId))
-					p->setValueNotifyingHost (p->convertTo0to1 (newScHp));
-				if (auto* p = vts.getParameter (scLpParamId))
-					p->setValueNotifyingHost (p->convertTo0to1 (newScLp));
-				if (auto* p = vts.getParameter (scHpOnParamId))
-					p->setValueNotifyingHost (newScHpOn ? 1.0f : 0.0f);
-				if (auto* p = vts.getParameter (scLpOnParamId))
-					p->setValueNotifyingHost (newScLpOn ? 1.0f : 0.0f);
-				if (auto* p = vts.getParameter (scHpSlopeParamId))
-					p->setValueNotifyingHost (p->convertTo0to1 ((float) newScHpSlope));
-				if (auto* p = vts.getParameter (scLpSlopeParamId))
-					p->setValueNotifyingHost (p->convertTo0to1 ((float) newScLpSlope));
-				if (auto* p = vts.getParameter (scGainParamId))
-					p->setValueNotifyingHost (p->convertTo0to1 (newScGain));
-
-				auto& display = loaderIndex == 0 ? safeThis->expDisplayA
-				              : (loaderIndex == 1 ? safeThis->expDisplayB : safeThis->expDisplayC);
-				display.setTooltip (formatExpTooltip (*orderState, newRatio));
-			}
-
-			delete viewport;
-			delete orderHandler;
-			delete scHpToggleHandler;
-			delete scLpToggleHandler;
-			delete scHpSlopeHandler;
-			delete scLpSlopeHandler;
-		}),
-		false);
-}
-
-//==============================================================================
-//  Export Prompt
-//==============================================================================
-void CABTRAudioProcessorEditor::openExportPrompt()
-{
-	using namespace TR;
-
-	lnf.setScheme (activeScheme);
-	setPromptOverlayActive (true);
-
-	auto* aw = new juce::AlertWindow ("", "", juce::MessageBoxIconType::NoIcon);
-	juce::Component::SafePointer<CABTRAudioProcessorEditor> safeThis (this);
-	aw->setLookAndFeel (&lnf);
-	aw->setColour (juce::AlertWindow::backgroundColourId, activeScheme.bg);
-
-	auto labelFont = lnf.getAlertWindowMessageFont();
-	labelFont.setHeight (labelFont.getHeight() * 1.20f);
-	auto titleFont = labelFont;
-	titleFont.setBold (true);
-	titleFont.setHeight (labelFont.getHeight() * 1.15f);
-
-	// Build form panel - all controls live inside this container
-	// so AlertWindow can correctly size itself via addCustomComponent
-	auto* formPanel = new juce::Component();
-
-	constexpr int formW = 380;
-	constexpr int rowH = 28;
-	constexpr int labelW = 90;
-	constexpr int controlX = labelW + 8;
-	constexpr int controlW = formW - controlX;
-	constexpr int gap = 6;
-	int fy = 0;
-
-	auto addFormLabel = [&] (const juce::String& text, int yPos)
-	{
-		auto* l = new juce::Label ("", text);
-		l->setFont (labelFont);
-		l->setColour (juce::Label::textColourId, activeScheme.text);
-		l->setJustificationType (juce::Justification::centredRight);
-		l->setBounds (0, yPos, labelW, rowH);
-		formPanel->addAndMakeVisible (l);
-		return l;
-	};
-
-	// Title
-	auto* titleLabel = new juce::Label ("title", "EXPORT IR");
-	titleLabel->setFont (titleFont);
-	titleLabel->setColour (juce::Label::textColourId, activeScheme.text);
-	titleLabel->setJustificationType (juce::Justification::centred);
-	titleLabel->setBounds (0, fy, formW, rowH);
-	formPanel->addAndMakeVisible (titleLabel);
-	fy += rowH + gap + 4;
-
-	// RATE
-	addFormLabel ("RATE", fy);
-	auto* rateCombo = new juce::ComboBox ("rate");
-	rateCombo->setLookAndFeel (&lnf);
-	rateCombo->addItem ("44100 Hz", 1);
-	rateCombo->addItem ("48000 Hz", 2);
-	rateCombo->addItem ("88200 Hz", 3);
-	rateCombo->addItem ("96000 Hz", 4);
-	rateCombo->addItem ("176400 Hz", 5);
-	rateCombo->addItem ("192000 Hz", 6);
-	const double hostSR = audioProcessor.getSampleRate();
-	int defaultRateId = 2;
-	if      (std::abs (hostSR - 44100.0)  < 1.0) defaultRateId = 1;
-	else if (std::abs (hostSR - 48000.0)  < 1.0) defaultRateId = 2;
-	else if (std::abs (hostSR - 88200.0)  < 1.0) defaultRateId = 3;
-	else if (std::abs (hostSR - 96000.0)  < 1.0) defaultRateId = 4;
-	else if (std::abs (hostSR - 176400.0) < 1.0) defaultRateId = 5;
-	else if (std::abs (hostSR - 192000.0) < 1.0) defaultRateId = 6;
-	rateCombo->setSelectedId (defaultRateId, juce::dontSendNotification);
-	rateCombo->setBounds (controlX, fy, controlW, rowH);
-	formPanel->addAndMakeVisible (rateCombo);
-	fy += rowH + gap;
-
-	// FORMAT
-	addFormLabel ("FORMAT", fy);
-	auto* formatCombo = new juce::ComboBox ("format");
-	formatCombo->setLookAndFeel (&lnf);
-	formatCombo->addItem ("WAV 16-bit", 1);
-	formatCombo->addItem ("WAV 24-bit", 2);
-	formatCombo->addItem ("WAV 32-bit float", 3);
-	formatCombo->addItem ("AIFF 24-bit", 4);
-	formatCombo->addItem ("FLAC 24-bit", 5);
-	formatCombo->setSelectedId (2, juce::dontSendNotification);
-	formatCombo->setBounds (controlX, fy, controlW, rowH);
-	formPanel->addAndMakeVisible (formatCombo);
-	fy += rowH + gap;
-
-	// LENGTH
-	addFormLabel ("LENGTH", fy);
-	auto* lengthLabel = new juce::Label ("length", "10.000s");
-	lengthLabel->setFont (labelFont);
-	lengthLabel->setColour (juce::Label::textColourId, activeScheme.text);
-	lengthLabel->setColour (juce::Label::backgroundColourId, juce::Colours::transparentBlack);
-	lengthLabel->setColour (juce::Label::outlineColourId, juce::Colours::transparentBlack);
-	lengthLabel->setJustificationType (juce::Justification::centred);
-	lengthLabel->setEditable (true, true, false);
-	lengthLabel->setBounds (controlX, fy, controlW, rowH);
-	formPanel->addAndMakeVisible (lengthLabel);
-
-	lengthLabel->onEditorShow = [lengthLabel, this, labelFont]()
-	{
-		if (auto* ed = lengthLabel->getCurrentTextEditor())
-		{
-			ed->setInputFilter (new NumericInputFilter (0.01, 10.0, 7, 3), true);
-			ed->setJustification (juce::Justification::centred);
-			ed->setFont (labelFont);
-			ed->setBorder (juce::BorderSize<int> (0));
-			ed->setIndents (0, 0);
-			ed->setColour (juce::TextEditor::outlineColourId,        juce::Colours::transparentBlack);
-			ed->setColour (juce::TextEditor::focusedOutlineColourId, juce::Colours::transparentBlack);
-			ed->setColour (juce::TextEditor::backgroundColourId,     juce::Colours::transparentBlack);
-			auto numText = lengthLabel->getText().trimCharactersAtEnd ("s");
-			ed->setText (numText, false);
-			ed->selectAll();
-		}
-	};
-
-	lengthLabel->onTextChange = [lengthLabel]()
-	{
-		auto raw = lengthLabel->getText().trimCharactersAtEnd ("s ");
-		double val = juce::jlimit (0.01, 10.0, raw.getDoubleValue());
-		int decimals = 1;
-		auto dotIdx = raw.indexOfChar ('.');
-		if (dotIdx >= 0)
-			decimals = juce::jlimit (1, 3, raw.length() - dotIdx - 1);
-		lengthLabel->setText (juce::String (val, decimals) + "s", juce::dontSendNotification);
-	};
-	fy += rowH + gap;
-
-	// TRIM SILENCE + MPT (same row, aligned with control area)
-	auto* trimToggle = new PromptToggleButton ("TRIM SILENCE");
-	trimToggle->setToggleState (true, juce::dontSendNotification);
-	trimToggle->setLookAndFeel (&lnf);
-	trimToggle->setColour (juce::ToggleButton::textColourId, activeScheme.text);
-	trimToggle->setColour (juce::ToggleButton::tickColourId, activeScheme.text);
-
-	auto* mptToggle = new PromptToggleButton ("MPT");
-	mptToggle->setToggleState (false, juce::dontSendNotification);
-	mptToggle->setLookAndFeel (&lnf);
-	mptToggle->setColour (juce::ToggleButton::textColourId, activeScheme.text);
-	mptToggle->setColour (juce::ToggleButton::tickColourId, activeScheme.text);
-	{
-		const int halfW = controlW / 2;
-		const int pad = 8;
-		trimToggle->setBounds (controlX, fy, halfW - pad, rowH);
-		mptToggle->setBounds (controlX + halfW + pad, fy, halfW - pad, rowH);
-	}
-	formPanel->addAndMakeVisible (trimToggle);
-	formPanel->addAndMakeVisible (mptToggle);
-	fy += rowH + gap;
-
-	// NORMALIZE 0dB (aligned with control area)
-	auto* normalizeToggle = new PromptToggleButton ("NORMALIZE 0dB");
-	normalizeToggle->setToggleState (false, juce::dontSendNotification);
-	normalizeToggle->setLookAndFeel (&lnf);
-	normalizeToggle->setColour (juce::ToggleButton::textColourId, activeScheme.text);
-	normalizeToggle->setColour (juce::ToggleButton::tickColourId, activeScheme.text);
-	normalizeToggle->setBounds (controlX, fy, controlW, rowH);
-	formPanel->addAndMakeVisible (normalizeToggle);
-	fy += rowH;
-
-	// Register form panel as custom component so AlertWindow sizes correctly
-	formPanel->setSize (formW, fy);
-	aw->addCustomComponent (formPanel);
-
-	// Buttons
-	aw->addButton ("EXPORT", 1, juce::KeyPress (juce::KeyPress::returnKey));
-	aw->addButton ("CANCEL", 0, juce::KeyPress (juce::KeyPress::escapeKey));
-
-	finalizePromptButtons (*aw, lnf, [] (juce::AlertWindow& a) { applyPromptShellSize (a); });
-
-	// Centre formPanel vertically between top and button row
-	{
-		const int buttonsTop = TR::getAlertButtonsTop (*aw);
-		const int availH     = buttonsTop - TR::kPromptBodyBottomPad;
-		const int panelY     = juce::jmax (TR::kPromptEditorMinTopPx,
-		                                   (availH - formPanel->getHeight()) / 2);
-		const int panelX     = (aw->getWidth() - formPanel->getWidth()) / 2;
-		formPanel->setBounds (panelX, panelY, formPanel->getWidth(), formPanel->getHeight());
-	}
-
-	if (safeThis != nullptr)
-	{
-		fitAlertWindowToEditor (*aw, safeThis.getComponent(), nullptr);
-		embedAlertWindowInOverlay (safeThis.getComponent(), aw);
-	}
-
-	aw->enterModalState (true,
-		juce::ModalCallbackFunction::create (
-			[safeThis, aw, formPanel, rateCombo, formatCombo, lengthLabel, trimToggle, normalizeToggle, mptToggle] (int result) mutable
-		{
-			const int rateId = (rateCombo != nullptr) ? rateCombo->getSelectedId() : 2;
-			const int formatId = (formatCombo != nullptr) ? formatCombo->getSelectedId() : 2;
-			const float maxLen = (lengthLabel != nullptr) ? juce ::jlimit (0.01f, 10.0f, lengthLabel->getText().trimCharactersAtEnd ("s").getFloatValue()) : 10.0f;
-			const bool trim = (trimToggle != nullptr) ? trimToggle->getToggleState() : true;
-			const bool normalize = (normalizeToggle != nullptr) ? normalizeToggle->getToggleState() : false;
-			const bool mpt = (mptToggle != nullptr) ? mptToggle->getToggleState() : false;
-
-			// Delete all form children, then form panel, then AlertWindow
-			while (formPanel->getNumChildComponents() > 0)
-				delete formPanel->getChildComponent (0);
-			delete formPanel;
-
-			std::unique_ptr<juce::AlertWindow> killer (aw);
-
-			if (safeThis == nullptr)
-				return;
-
-			safeThis->setPromptOverlayActive (false);
-
-			if (result != 1)
-				return;
-
-			double targetRate = 48000.0;
-			switch (rateId)
-			{
-				case 1: targetRate = 44100.0;  break;
-				case 2: targetRate = 48000.0;  break;
-				case 3: targetRate = 88200.0;  break;
-				case 4: targetRate = 96000.0;  break;
-				case 5: targetRate = 176400.0; break;
-				case 6: targetRate = 192000.0; break;
-			}
-
-			const int formatType = formatId - 1;
-			juce::String ext = ".wav";
-			if (formatId == 4) ext = ".aiff";
-			if (formatId == 5) ext = ".flac";
-
-			juce::String baseName = "CAB-TR_export";
-
-			safeThis->exportChooser = std::make_unique<juce::FileChooser> (
-				"Export Impulse Response",
-				juce::File::getSpecialLocation (juce::File::userDesktopDirectory)
-					.getChildFile (baseName + ext),
-				"*" + ext);
-
-			auto safeThis2 = safeThis;
-			safeThis->exportChooser->launchAsync (
-				juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-				[safeThis2, targetRate, formatType, maxLen, trim, normalize, mpt, ext] (const juce::FileChooser& fc)
-				{
-					if (safeThis2 == nullptr)
-						return;
-
-					auto file = fc.getResult();
-					if (file == juce::File())
-						return;
-
-					if (! file.hasFileExtension (ext.substring (1)))
-						file = file.withFileExtension (ext.substring (1));
-
-					const bool ok = safeThis2->audioProcessor.exportCombinedIR (
-						targetRate, formatType, maxLen, trim, normalize, mpt, file);
-
-					if (! ok)
-					{
-						juce::AlertWindow::showMessageBoxAsync (
-							juce::MessageBoxIconType::WarningIcon,
-							"Export Failed",
-							"Could not export the impulse response.\n"
-							"Make sure at least one IR is loaded and enabled.");
-					}
-				});
-		}),
-		true);
 }
 
 void CABTRAudioProcessorEditor::openInfoPopup()
 {
-	lnf.setScheme (activeScheme);
-
-	setPromptOverlayActive (true);
-
-	auto* aw = new juce::AlertWindow ("", "", juce::AlertWindow::NoIcon);
-	juce::Component::SafePointer<juce::AlertWindow> safeAw (aw);
-	juce::Component::SafePointer<CABTRAudioProcessorEditor> safeThis (this);
-	aw->setLookAndFeel (&lnf);
-	aw->addButton ("OK", 1, juce::KeyPress (juce::KeyPress::returnKey));
-	aw->addButton ("GRAPHICS", 2);
-	aw->setEscapeKeyCancels (true);
-
-	applyPromptShellSize (*aw);
-
-	// Body content: parsed from InfoContent.h XML
-	auto* bodyContent = new juce::Component();
-	bodyContent->setComponentID ("bodyContent");
-
-	auto infoFont = lnf.getAlertWindowMessageFont();
-	infoFont.setHeight (infoFont.getHeight() * 1.45f);
-
-	auto headingFont = infoFont;
-	headingFont.setBold (true);
-	headingFont.setHeight (infoFont.getHeight() * 1.25f);
-
-	auto linkFont = infoFont;
-	linkFont.setHeight (infoFont.getHeight() * 1.08f);
-
-	auto poemFont = infoFont;
-	poemFont.setItalic (true);
-
-	auto xmlDoc = juce::XmlDocument::parse (InfoContent::xml);
-	auto* contentNode = xmlDoc != nullptr ? xmlDoc->getChildByName ("content") : nullptr;
-
-	if (contentNode != nullptr)
-	{
-		int elemIdx = 0;
-		for (auto* node : contentNode->getChildIterator())
-		{
-			const auto tag  = node->getTagName();
-			const auto text = node->getAllSubText().trim();
-			const auto id   = tag + juce::String (elemIdx++);
-
-			if (tag == "heading")
-			{
-				auto* l = new juce::Label (id, text);
-				l->setComponentID (id);
-				l->setJustificationType (juce::Justification::centred);
-				applyLabelTextColour (*l, activeScheme.text);
-				l->setFont (headingFont);
-				bodyContent->addAndMakeVisible (l);
-			}
-			else if (tag == "text" || tag == "separator")
-			{
-				auto* l = new juce::Label (id, text);
-				l->setComponentID (id);
-				l->setJustificationType (juce::Justification::centred);
-				applyLabelTextColour (*l, activeScheme.text);
-				l->setFont (infoFont);
-				l->setBorderSize (juce::BorderSize<int> (0));
-				bodyContent->addAndMakeVisible (l);
-			}
-			else if (tag == "link")
-			{
-				const auto url = node->getStringAttribute ("url");
-				auto* lnk = new juce::HyperlinkButton (text, juce::URL (url));
-				lnk->setComponentID (id);
-				lnk->setJustificationType (juce::Justification::centred);
-				lnk->setColour (juce::HyperlinkButton::textColourId, activeScheme.text);
-				lnk->setFont (linkFont, false, juce::Justification::centred);
-				lnk->setTooltip ("");
-				bodyContent->addAndMakeVisible (lnk);
-			}
-			else if (tag == "poem")
-			{
-				auto* l = new juce::Label (id, text);
-				l->setComponentID (id);
-				l->setJustificationType (juce::Justification::centred);
-				applyLabelTextColour (*l, activeScheme.text);
-				l->setFont (poemFont);
-				l->setBorderSize (juce::BorderSize<int> (0, 0, 0, 0));
-				l->getProperties().set ("poemPadFraction", 0.12f);
-				bodyContent->addAndMakeVisible (l);
-			}
-			else if (tag == "spacer")
-			{
-				auto* l = new juce::Label (id, "");
-				l->setComponentID (id);
-				l->setFont (infoFont);
-				l->setBorderSize (juce::BorderSize<int> (0));
-				bodyContent->addAndMakeVisible (l);
-			}
-		}
-	}
-
-	auto* viewport = new juce::Viewport();
-	viewport->setComponentID ("bodyViewport");
-	viewport->setViewedComponent (bodyContent, true);
-	viewport->setScrollBarsShown (true, false);
-	viewport->setScrollBarThickness (8);
-	viewport->setLookAndFeel (&lnf);
-	aw->addAndMakeVisible (viewport);
-
-	layoutInfoPopupContent (*aw);
-
-	if (safeThis != nullptr)
-	{
-		fitAlertWindowToEditor (*aw, safeThis.getComponent(), [] (juce::AlertWindow& a)
-		{
-			layoutInfoPopupContent (a);
-		});
-
-		embedAlertWindowInOverlay (safeThis.getComponent(), aw);
-	}
-	else
-	{
-		aw->centreAroundComponent (this, aw->getWidth(), aw->getHeight());
-		bringPromptWindowToFront (*aw);
-		aw->repaint();
-	}
-
-	juce::MessageManager::callAsync ([safeAw, safeThis]()
-	{
-		if (safeAw == nullptr || safeThis == nullptr)
-			return;
-
-		bringPromptWindowToFront (*safeAw);
-		safeAw->repaint();
-	});
-
-	aw->enterModalState (true,
-		juce::ModalCallbackFunction::create ([safeThis = juce::Component::SafePointer<CABTRAudioProcessorEditor> (this), aw] (int result) mutable
-		{
-			std::unique_ptr<juce::AlertWindow> killer (aw);
-
-			if (safeThis == nullptr)
-				return;
-
-			if (result == 2)
-			{
-				safeThis->openGraphicsPopup();
-				return;
-			}
-
-			safeThis->setPromptOverlayActive (false);
-		}));
+	TR::openInfoPopupFromXmlShared (this, lnf, activeScheme, InfoContent::xml,
+		[this] { openGraphicsPopup(); });
 }
 
 void CABTRAudioProcessorEditor::openGraphicsPopup()
 {
-	lnf.setScheme (activeScheme);
+	paletteState.useCustom = audioProcessor.getUiUseCustomPalette();
+	ioFxEnabled = audioProcessor.getUiIoFxEnabled();
+	for (int i = 0; i < TR::LoaderPaletteState::colourCount; ++i)
+		paletteState.customColours[(size_t) i] = audioProcessor.getUiCustomPaletteColour (i);
+	refreshActivePalette();
 
-	useCustomPalette = audioProcessor.getUiUseCustomPalette();
-	applyCrtState (audioProcessor.getUiFxTailEnabled());
-	applyActivePalette();
-
-	setPromptOverlayActive (true);
-
-	auto* aw = new juce::AlertWindow ("", "", juce::AlertWindow::NoIcon);
-	juce::Component::SafePointer<CABTRAudioProcessorEditor> safeThis (this);
-	juce::Component::SafePointer<juce::AlertWindow> safeAw (aw);
-	aw->setLookAndFeel (&lnf);
-	aw->addButton ("OK", 1, juce::KeyPress (juce::KeyPress::returnKey));
-	aw->setEscapeKeyCancels (true);
-
-	auto labelFont = lnf.getAlertWindowMessageFont();
-	labelFont.setHeight (labelFont.getHeight() * 1.20f);
-
-	auto addPopupLabel = [this, aw] (const juce::String& id,
-	                                 const juce::String& text,
-	                                 juce::Font font,
-	                                 juce::Justification justification = juce::Justification::centredLeft)
-	{
-		auto* label = new PopupClickableLabel (id, text);
-		label->setComponentID (id);
-		label->setJustificationType (justification);
-		applyLabelTextColour (*label, activeScheme.text);
-		label->setBorderSize (juce::BorderSize<int> (0));
-		label->setFont (font);
-		label->setMouseCursor (juce::MouseCursor::PointingHandCursor);
-		aw->addAndMakeVisible (label);
-		return label;
-	};
-
-	auto* defaultToggle = new PromptToggleButton ("");
-	defaultToggle->setComponentID ("paletteDefaultToggle");
-	aw->addAndMakeVisible (defaultToggle);
-
-	auto* defaultLabel = addPopupLabel ("paletteDefaultLabel", "DFLT", labelFont);
-
-	auto* customToggle = new PromptToggleButton ("");
-	customToggle->setComponentID ("paletteCustomToggle");
-	aw->addAndMakeVisible (customToggle);
-
-	auto* customLabel = addPopupLabel ("paletteCustomLabel", "CSTM", labelFont);
-
-	auto paletteTitleFont = labelFont;
-	paletteTitleFont.setHeight (paletteTitleFont.getHeight() * 1.30f);
-	addPopupLabel ("paletteTitle", "PALETTE", paletteTitleFont, juce::Justification::centredLeft);
-
-	for (int i = 0; i < 2; ++i)
-	{
-		auto* dflt = new juce::TextButton();
-		dflt->setComponentID ("defaultSwatch" + juce::String (i));
-		dflt->setTooltip ("Default palette colour " + juce::String (i + 1));
-		aw->addAndMakeVisible (dflt);
-
-		auto* custom = new PopupSwatchButton();
-		custom->setComponentID ("customSwatch" + juce::String (i));
-		custom->setTooltip (colourToHexRgb (customPalette[(size_t) i]));
-		aw->addAndMakeVisible (custom);
-	}
-
-	auto* fxToggle = new PromptToggleButton ("");
-	fxToggle->setComponentID ("fxToggle");
-	fxToggle->setToggleState (crtEnabled, juce::dontSendNotification);
-	fxToggle->onClick = [safeThis, fxToggle]()
-	{
-		if (safeThis == nullptr || fxToggle == nullptr)
-			return;
-
-		safeThis->applyCrtState (fxToggle->getToggleState());
-		safeThis->audioProcessor.setUiFxTailEnabled (safeThis->crtEnabled);
-		safeThis->repaint();
-	};
-	aw->addAndMakeVisible (fxToggle);
-
-	auto* fxLabel = addPopupLabel ("fxLabel", "GRAPHIC FX", labelFont);
-
-	auto syncAndRepaintPopup = [safeThis, safeAw]()
-	{
-		if (safeThis == nullptr || safeAw == nullptr)
-			return;
-
-		syncGraphicsPopupState (*safeAw, safeThis->defaultPalette, safeThis->customPalette, safeThis->useCustomPalette);
-		layoutGraphicsPopupContent (*safeAw);
-		safeAw->repaint();
-	};
-
-	auto applyPaletteAndRepaint = [safeThis]()
-	{
-		if (safeThis == nullptr)
-			return;
-
-		safeThis->applyActivePalette();
-		safeThis->repaint();
-	};
-
-	defaultToggle->onClick = [safeThis, defaultToggle, customToggle, applyPaletteAndRepaint, syncAndRepaintPopup]() mutable
-	{
-		if (safeThis == nullptr || defaultToggle == nullptr || customToggle == nullptr)
-			return;
-
-		safeThis->useCustomPalette = false;
-		safeThis->audioProcessor.setUiUseCustomPalette (safeThis->useCustomPalette);
-		defaultToggle->setToggleState (true, juce::dontSendNotification);
-		customToggle->setToggleState (false, juce::dontSendNotification);
-		applyPaletteAndRepaint();
-		syncAndRepaintPopup();
-	};
-
-	customToggle->onClick = [safeThis, defaultToggle, customToggle, applyPaletteAndRepaint, syncAndRepaintPopup]() mutable
-	{
-		if (safeThis == nullptr || defaultToggle == nullptr || customToggle == nullptr)
-			return;
-
-		safeThis->useCustomPalette = true;
-		safeThis->audioProcessor.setUiUseCustomPalette (safeThis->useCustomPalette);
-		defaultToggle->setToggleState (false, juce::dontSendNotification);
-		customToggle->setToggleState (true, juce::dontSendNotification);
-		applyPaletteAndRepaint();
-		syncAndRepaintPopup();
-	};
-
-	if (defaultLabel != nullptr && defaultToggle != nullptr)
-		defaultLabel->onClick = [defaultToggle]() { defaultToggle->triggerClick(); };
-
-	if (customLabel != nullptr && customToggle != nullptr)
-		customLabel->onClick = [customToggle]() { customToggle->triggerClick(); };
-
-	if (fxLabel != nullptr && fxToggle != nullptr)
-		fxLabel->onClick = [fxToggle]() { fxToggle->triggerClick(); };
-
-	for (int i = 0; i < 2; ++i)
-	{
-		if (auto* customSwatch = dynamic_cast<PopupSwatchButton*> (aw->findChildWithID ("customSwatch" + juce::String (i))))
+	TR::openGraphicsPopupShared (this, lnf, activeScheme,
+		paletteState.defaultColours, paletteState.customColours, paletteState.useCustom, ioFxEnabled,
+		[this] (bool enabled)
 		{
-			customSwatch->onLeftClick = [safeThis, safeAw, i]()
-			{
-				if (safeThis == nullptr)
-					return;
-
-				auto& rng = juce::Random::getSystemRandom();
-				const auto randomColour = juce::Colour::fromRGB ((juce::uint8) rng.nextInt (256),
-				                                                 (juce::uint8) rng.nextInt (256),
-				                                                 (juce::uint8) rng.nextInt (256));
-
-				safeThis->customPalette[(size_t) i] = randomColour;
-				safeThis->audioProcessor.setUiCustomPaletteColour (i, randomColour);
-				if (safeThis->useCustomPalette)
-				{
-					safeThis->applyActivePalette();
-					safeThis->repaint();
-				}
-
-				if (safeAw != nullptr)
-				{
-					syncGraphicsPopupState (*safeAw, safeThis->defaultPalette, safeThis->customPalette, safeThis->useCustomPalette);
-					layoutGraphicsPopupContent (*safeAw);
-					safeAw->repaint();
-				}
-			};
-
-			customSwatch->onRightClick = [safeThis, safeAw, i]()
-			{
-				if (safeThis == nullptr)
-					return;
-
-				const auto scheme = safeThis->activeScheme;
-
-				auto* colorAw = new juce::AlertWindow ("", "", juce::AlertWindow::NoIcon);
-				colorAw->setLookAndFeel (&safeThis->lnf);
-				colorAw->addTextEditor ("hex", colourToHexRgb (safeThis->customPalette[(size_t) i]), juce::String());
-
-				if (auto* te = colorAw->getTextEditor ("hex"))
-					te->setInputFilter (new HexInputFilter(), true);
-
-				colorAw->addButton ("OK", 1, juce::KeyPress (juce::KeyPress::returnKey));
-				colorAw->addButton ("CANCEL", 0, juce::KeyPress (juce::KeyPress::escapeKey));
-
-				finalizePromptButtons (*colorAw, safeThis->lnf,
-				                       [] (juce::AlertWindow& a) { applyPromptShellSize (a); });
-
-				const juce::Font& kHexPromptFont = kBoldFont40();
-
-				preparePromptTextEditor (*colorAw, "hex", scheme.bg, scheme.text, scheme.fg, kHexPromptFont, true, 6);
-
-				if (safeThis != nullptr)
-				{
-					fitAlertWindowToEditor (*colorAw, safeThis.getComponent(), [&] (juce::AlertWindow& a)
-					{
-						layoutAlertWindowButtons (a);
-						preparePromptTextEditor (a, "hex", scheme.bg, scheme.text, scheme.fg, kHexPromptFont, true, 6);
-					});
-
-					embedAlertWindowInOverlay (safeThis.getComponent(), colorAw, true);
-				}
-				else
-				{
-					colorAw->centreAroundComponent (safeThis.getComponent(), colorAw->getWidth(), colorAw->getHeight());
-					bringPromptWindowToFront (*colorAw);
-					if (safeThis != nullptr && safeThis->tooltipWindow)
-						safeThis->tooltipWindow->toFront (true);
-					colorAw->repaint();
-				}
-
-				preparePromptTextEditor (*colorAw, "hex", scheme.bg, scheme.text, scheme.fg, kHexPromptFont, true, 6);
-
-				juce::Component::SafePointer<juce::AlertWindow> safeColorAw (colorAw);
-				juce::MessageManager::callAsync ([safeColorAw]()
-				{
-					if (safeColorAw == nullptr)
-						return;
-					bringPromptWindowToFront (*safeColorAw);
-					safeColorAw->repaint();
-				});
-
-				colorAw->enterModalState (true,
-					juce::ModalCallbackFunction::create ([safeThis, safeAw, colorAw, i] (int result) mutable
-					{
-						std::unique_ptr<juce::AlertWindow> killer (colorAw);
-						if (safeThis == nullptr)
-							return;
-
-						if (result != 1)
-							return;
-
-						juce::Colour parsed;
-						if (! tryParseHexColour (killer->getTextEditorContents ("hex"), parsed))
-							return;
-
-						safeThis->customPalette[(size_t) i] = parsed;
-						safeThis->audioProcessor.setUiCustomPaletteColour (i, parsed);
-						if (safeThis->useCustomPalette)
-						{
-							safeThis->applyActivePalette();
-							safeThis->repaint();
-						}
-
-						if (safeAw != nullptr)
-						{
-							syncGraphicsPopupState (*safeAw, safeThis->defaultPalette, safeThis->customPalette, safeThis->useCustomPalette);
-							layoutGraphicsPopupContent (*safeAw);
-							safeAw->repaint();
-						}
-					}));
-			};
-		}
-	}
-
-	applyPromptShellSize (*aw);
-	syncGraphicsPopupState (*aw, defaultPalette, customPalette, useCustomPalette);
-	layoutGraphicsPopupContent (*aw);
-
-	if (safeThis != nullptr)
-	{
-		fitAlertWindowToEditor (*aw, safeThis.getComponent(), [&] (juce::AlertWindow& a)
+			paletteState.useCustom = enabled;
+			audioProcessor.setUiUseCustomPalette (enabled);
+			refreshActivePalette();
+			repaint();
+		},
+		[this] (int index, juce::Colour colour)
 		{
-			syncGraphicsPopupState (a, defaultPalette, customPalette, useCustomPalette);
-			layoutGraphicsPopupContent (a);
-		});
-	}
-	if (safeThis != nullptr)
-	{
-		embedAlertWindowInOverlay (safeThis.getComponent(), aw);
-
-		juce::MessageManager::callAsync ([safeAw, safeThis]()
-		{
-			if (safeAw == nullptr || safeThis == nullptr)
+			if (index < 0 || index >= TR::LoaderPaletteState::colourCount)
 				return;
-
-			safeAw->toFront (false);
-			safeAw->repaint();
-		});
-	}
-	else
-	{
-		aw->centreAroundComponent (this, aw->getWidth(), aw->getHeight());
-		bringPromptWindowToFront (*aw);
-		aw->repaint();
-	}
-
-	aw->enterModalState (true,
-		juce::ModalCallbackFunction::create ([safeThis, aw] (int) mutable
+			paletteState.customColours[(size_t) index] = colour;
+			audioProcessor.setUiCustomPaletteColour (index, colour);
+			refreshActivePalette();
+			repaint();
+		},
+		[this] (bool enabled)
 		{
-			std::unique_ptr<juce::AlertWindow> killer (aw);
-			if (safeThis != nullptr)
-				safeThis->setPromptOverlayActive (false);
-		}));
+			ioFxEnabled = enabled;
+			audioProcessor.setUiIoFxEnabled (enabled);
+			updateIoFxMeterSliders();
+			repaint();
+		},
+		[this]
+		{
+			refreshActivePalette();
+			repaint();
+		});
+}
+
+void CABTRAudioProcessorEditor::openChaosPrompt (int loaderIndex, bool isFilter)
+{
+	const auto& ids = kLoaderParams[juce::jlimit (0, 2, loaderIndex)];
+	auto& vts = audioProcessor.getValueTreeState();
+
+	TR::SimpleChaosPromptBinding binding;
+	binding.amountParamId = isFilter ? ids.chaosAmtFilter : ids.chaosAmt;
+	binding.speedParamId  = isFilter ? ids.chaosSpdFilter : ids.chaosSpd;
+
+	TR::openSimpleChaosPromptAction (this, lnf, activeScheme, vts, binding,
+		[this]
+		{
+			refreshLegendTextCache();
+			repaint();
+		});
+}
+
+void CABTRAudioProcessorEditor::openExpPrompt (int loaderIndex)
+{
+	const auto& ids = kLoaderParams[juce::jlimit (0, 2, loaderIndex)];
+	auto& vts = audioProcessor.getValueTreeState();
+
+	std::vector<TR::SimpleRowsPromptContent::Row> rows;
+
+	{
+		TR::SimpleRowsPromptContent::Row row;
+		row.label = "ORDER";
+		row.min = 0.0f;
+		row.max = 1.0f;
+		row.value = TR::getParameterPlain (vts, ids.expOrder, 0.0f);
+		row.def = 0.0f;
+		row.kind = TR::SimpleRowKind::toggle2;
+		row.choices = { "PRE", "POST" };
+		row.apply = [&vts, ids] (float value)
+		{
+			TR::setParameterPlain (vts, ids.expOrder, (float) juce::roundToInt (value));
+		};
+		rows.push_back (std::move (row));
+	}
+
+	rows.push_back ({ "RATIO", "", CABTRAudioProcessor::kExpRatioMin, CABTRAudioProcessor::kExpRatioMax,
+	                  TR::getParameterPlain (vts, ids.expRatio, CABTRAudioProcessor::kExpRatioDefault),
+	                  CABTRAudioProcessor::kExpRatioDefault, 1,
+	                  [&vts, ids] (float value) { TR::setParameterPlain (vts, ids.expRatio, value); } });
+	rows.push_back ({ "THR", "dB", CABTRAudioProcessor::kExpThreshMin, CABTRAudioProcessor::kExpThreshMax,
+	                  TR::getParameterPlain (vts, ids.expThresh, CABTRAudioProcessor::kExpThreshDefault),
+	                  CABTRAudioProcessor::kExpThreshDefault, 1,
+	                  [&vts, ids] (float value) { TR::setParameterPlain (vts, ids.expThresh, value); } });
+	rows.push_back ({ "KNEE", "dB", CABTRAudioProcessor::kExpKneeMin, CABTRAudioProcessor::kExpKneeMax,
+	                  TR::getParameterPlain (vts, ids.expKnee, CABTRAudioProcessor::kExpKneeDefault),
+	                  CABTRAudioProcessor::kExpKneeDefault, 1,
+	                  [&vts, ids] (float value) { TR::setParameterPlain (vts, ids.expKnee, value); } });
+	rows.push_back ({ "ATK", "ms", CABTRAudioProcessor::kExpAtkMin, CABTRAudioProcessor::kExpAtkMax,
+	                  TR::getParameterPlain (vts, ids.expAtk, CABTRAudioProcessor::kExpAtkDefault),
+	                  CABTRAudioProcessor::kExpAtkDefault, 1,
+	                  [&vts, ids] (float value) { TR::setParameterPlain (vts, ids.expAtk, value); } });
+	rows.push_back ({ "RLS", "ms", CABTRAudioProcessor::kExpRelMin, CABTRAudioProcessor::kExpRelMax,
+	                  TR::getParameterPlain (vts, ids.expRel, CABTRAudioProcessor::kExpRelDefault),
+	                  CABTRAudioProcessor::kExpRelDefault, 0,
+	                  [&vts, ids] (float value) { TR::setParameterPlain (vts, ids.expRel, value); } });
+	rows.push_back ({ "SC GAIN", "dB", CABTRAudioProcessor::kExpScGainMin, CABTRAudioProcessor::kExpScGainMax,
+	                  TR::getParameterPlain (vts, ids.expScGain, CABTRAudioProcessor::kExpScGainDefault),
+	                  CABTRAudioProcessor::kExpScGainDefault, 1,
+	                  [&vts, ids] (float value) { TR::setParameterPlain (vts, ids.expScGain, value); } });
+
+	{
+		TR::SimpleRowsPromptContent::Row row;
+		row.label = "";
+		row.min = 0.0f;
+		row.max = 1.0f;
+		row.value = TR::getParameterPlain (vts, ids.expScHpOn, CABTRAudioProcessor::kExpScHpOnDefault ? 1.0f : 0.0f);
+		row.def = CABTRAudioProcessor::kExpScHpOnDefault ? 1.0f : 0.0f;
+		row.kind = TR::SimpleRowKind::checkboxWithToggle;
+		row.choices = { "HP", "6dB/oct", "12dB/oct", "24dB/oct" };
+		row.toggleValue = TR::getParameterPlain (vts, ids.expScHpSlope, (float) CABTRAudioProcessor::kExpScHpSlopeDefault);
+		row.apply = [&vts, ids] (float value) { TR::setParameterPlain (vts, ids.expScHpOn, value >= 0.5f ? 1.0f : 0.0f); };
+		row.applyToggle = [&vts, ids] (float value) { TR::setParameterPlain (vts, ids.expScHpSlope, (float) juce::jlimit (CABTRAudioProcessor::kFilterSlopeMin, CABTRAudioProcessor::kFilterSlopeMax, juce::roundToInt (value))); };
+		rows.push_back (std::move (row));
+	}
+	rows.push_back ({ "SC HP", "Hz", CABTRAudioProcessor::kExpScFreqMin, CABTRAudioProcessor::kExpScFreqMax,
+	                  TR::getParameterPlain (vts, ids.expScHp, CABTRAudioProcessor::kExpScHpDefault),
+	                  CABTRAudioProcessor::kExpScHpDefault, 0,
+	                  [&vts, ids] (float value) { TR::setParameterPlain (vts, ids.expScHp, value); } });
+
+	{
+		TR::SimpleRowsPromptContent::Row row;
+		row.label = "";
+		row.min = 0.0f;
+		row.max = 1.0f;
+		row.value = TR::getParameterPlain (vts, ids.expScLpOn, CABTRAudioProcessor::kExpScLpOnDefault ? 1.0f : 0.0f);
+		row.def = CABTRAudioProcessor::kExpScLpOnDefault ? 1.0f : 0.0f;
+		row.kind = TR::SimpleRowKind::checkboxWithToggle;
+		row.choices = { "LP", "6dB/oct", "12dB/oct", "24dB/oct" };
+		row.toggleValue = TR::getParameterPlain (vts, ids.expScLpSlope, (float) CABTRAudioProcessor::kExpScLpSlopeDefault);
+		row.apply = [&vts, ids] (float value) { TR::setParameterPlain (vts, ids.expScLpOn, value >= 0.5f ? 1.0f : 0.0f); };
+		row.applyToggle = [&vts, ids] (float value) { TR::setParameterPlain (vts, ids.expScLpSlope, (float) juce::jlimit (CABTRAudioProcessor::kFilterSlopeMin, CABTRAudioProcessor::kFilterSlopeMax, juce::roundToInt (value))); };
+		rows.push_back (std::move (row));
+	}
+	rows.push_back ({ "SC LP", "Hz", CABTRAudioProcessor::kExpScFreqMin, CABTRAudioProcessor::kExpScFreqMax,
+	                  TR::getParameterPlain (vts, ids.expScLp, CABTRAudioProcessor::kExpScLpDefault),
+	                  CABTRAudioProcessor::kExpScLpDefault, 0,
+	                  [&vts, ids] (float value) { TR::setParameterPlain (vts, ids.expScLp, value); } });
+
+	TR::openRowsPromptShared (this, lnf, activeScheme, "EXP", std::move (rows));
+	refreshLegendTextCache();
+	repaint();
+}
+
+void CABTRAudioProcessorEditor::openEnvPrompt (int loaderIndex)
+{
+	const auto& ids = kLoaderParams[juce::jlimit (0, 2, loaderIndex)];
+	auto& vts = audioProcessor.getValueTreeState();
+
+	std::vector<TR::SimpleRowsPromptContent::Row> rows;
+	rows.push_back ({ "ATK", "ms", CABTRAudioProcessor::kEnvTimeMin, CABTRAudioProcessor::kEnvTimeMax,
+	                  TR::getParameterPlain (vts, ids.envAtk, CABTRAudioProcessor::kEnvTimeDefault),
+	                  CABTRAudioProcessor::kEnvTimeDefault, 0,
+	                  [&vts, ids] (float value) { TR::setParameterPlain (vts, ids.envAtk, value); } });
+	rows.push_back ({ "RLS", "ms", CABTRAudioProcessor::kEnvTimeMin, CABTRAudioProcessor::kEnvTimeMax,
+	                  TR::getParameterPlain (vts, ids.envRls, CABTRAudioProcessor::kEnvTimeDefault),
+	                  CABTRAudioProcessor::kEnvTimeDefault, 0,
+	                  [&vts, ids] (float value) { TR::setParameterPlain (vts, ids.envRls, value); } });
+
+	TR::openRowsPromptShared (this, lnf, activeScheme, "ENV", std::move (rows));
+	refreshLegendTextCache();
+	repaint();
+}
+
+void CABTRAudioProcessorEditor::openFilterPrompt (int loaderIndex)
+{
+	const auto& ids = kLoaderParams[juce::jlimit (0, 2, loaderIndex)];
+
+	TR::FilterPromptSpec spec;
+	spec.hpParam = ids.hpFreq;
+	spec.lpParam = ids.lpFreq;
+	spec.hpOnParam = ids.hpOn;
+	spec.lpOnParam = ids.lpOn;
+	spec.hpSlopeParam = ids.hpSlope;
+	spec.lpSlopeParam = ids.lpSlope;
+	spec.freqMin = CABTRAudioProcessor::kFilterFreqMin;
+	spec.freqMax = CABTRAudioProcessor::kFilterFreqMax;
+	spec.hpDefault = CABTRAudioProcessor::kFilterHpFreqDefault;
+	spec.lpDefault = CABTRAudioProcessor::kFilterLpFreqDefault;
+	spec.slopeMin = CABTRAudioProcessor::kFilterSlopeMin;
+	spec.slopeMax = CABTRAudioProcessor::kFilterSlopeMax;
+	spec.refreshFilterDisplay = [this, loaderIndex]
+	{
+		getLoaderRefs (loaderIndex).filterBar.updateFromProcessor();
+		refreshLegendTextCache();
+		repaint();
+	};
+
+	TR::openFilterPromptShared (this, lnf, activeScheme, audioProcessor.getValueTreeState(), spec);
+}
+
+void CABTRAudioProcessorEditor::openExportPrompt()
+{
+}
+
+void CABTRAudioProcessorEditor::openMixSendPrompt()
+{
 }
 
 void CABTRAudioProcessorEditor::applyLabelTextColour (juce::Label& label, juce::Colour colour)

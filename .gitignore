@@ -36,3 +36,6 @@ ThirdParty/fftw3/*.f03
 /.vscode/
 _codex_backups/
 README_ES.md
+
+# Generated release stress fixtures
+tools/_stress_irs/

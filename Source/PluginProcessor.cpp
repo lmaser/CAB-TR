@@ -108,6 +108,7 @@
 namespace
 {
 	constexpr const char* kVariationInstanceSeedProperty = "variationInstanceSeed";
+	constexpr int kRtWorkBufferMaxSamples = 65536;
 
 	inline juce::int64 createVariationInstanceSeed() noexcept
 	{
@@ -152,6 +153,21 @@ namespace
 	inline int loadRelaxedInt (std::atomic<float>* p, int def = 0) noexcept
 	{
 		return static_cast<int> (std::lround (loadRelaxed (p, static_cast<float> (def))));
+	}
+
+	inline float measureBufferPeak (const juce::AudioBuffer<float>& buffer, int numSamples) noexcept
+	{
+		float peak = 0.0f;
+		const int channels = buffer.getNumChannels();
+		for (int ch = 0; ch < channels; ++ch)
+			peak = juce::jmax (peak, buffer.getMagnitude (ch, 0, numSamples));
+		return peak;
+	}
+
+	inline void updateMeterPeak (std::atomic<float>& meter, float blockPeak) noexcept
+	{
+		const float previous = meter.load (std::memory_order_relaxed);
+		meter.store (juce::jmax (blockPeak, previous * 0.88f), std::memory_order_relaxed);
 	}
 
 	struct BiquadCoefficients
@@ -404,6 +420,11 @@ static void computeCombinedMatchBell (int route,
                                       const CABTRAudioProcessor::IRLoaderState& stateB, bool activeB, float mixB,
                                       const CABTRAudioProcessor::IRLoaderState& stateC, bool activeC, float mixC,
                                       float& outFreqHz, float& outGainDb, float& outQ) noexcept;
+static void computeCombinedMatchBell2 (int route,
+                                       const CABTRAudioProcessor::IRLoaderState& stateA, bool activeA, float mixA,
+                                       const CABTRAudioProcessor::IRLoaderState& stateB, bool activeB, float mixB,
+                                       const CABTRAudioProcessor::IRLoaderState& stateC, bool activeC, float mixC,
+                                       float& outFreqHz, float& outGainDb, float& outQ) noexcept;
 
 //==============================================================================
 CABTRAudioProcessor::CABTRAudioProcessor()
@@ -511,6 +532,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout CABTRAudioProcessor::createP
 	// ============================================================================
 	layout.add (std::make_unique<juce::AudioParameterBool> (
 		kParamEnableA, "Enable A", false));
+	layout.add (std::make_unique<juce::AudioParameterChoice> (
+		kParamLoaderTypeA, "Loader Type A", juce::StringArray { "CLEAN", "IR" }, kLoaderTypeDefault));
 	layout.add (std::make_unique<juce::AudioParameterFloat> (
 		kParamHpFreqA, "HP Freq A", 
 		juce::NormalisableRange<float> (kFilterFreqMin, kFilterFreqMax, 0.01f, 0.35f),
@@ -554,9 +577,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout CABTRAudioProcessor::createP
 		juce::NormalisableRange<float> (kSizeMin, kSizeMax, 0.01f, 0.5f), 
 		kSizeDefault));
 	layout.add (std::make_unique<juce::AudioParameterFloat> (
-		kParamDelayA, "Delay A",
-		juce::NormalisableRange<float> (kDelayMin, kDelayMax, 0.001f, 0.25f),
-		kDelayDefault));
+		kParamOffsetA, "Offset A",
+		juce::NormalisableRange<float> (kOffsetMin, kOffsetMax, 0.001f, 0.25f),
+		kOffsetDefault));
 	layout.add (std::make_unique<juce::AudioParameterFloat> (
 		kParamPanA, "Pan A", kPanMin, kPanMax, kPanDefault));
 	layout.add (std::make_unique<juce::AudioParameterFloat> (
@@ -573,7 +596,17 @@ juce::AudioProcessorValueTreeState::ParameterLayout CABTRAudioProcessor::createP
 	layout.add (std::make_unique<juce::AudioParameterBool> (
 		kParamInvA, "Invert A", false));
 	layout.add (std::make_unique<juce::AudioParameterBool> (
-		kParamNormA, "Normalize A", false));
+		kParamNormA, "Normalize A", true));
+	layout.add (std::make_unique<juce::AudioParameterBool> (
+		kParamEnvA, "Envelope A", false));
+	layout.add (std::make_unique<juce::AudioParameterFloat> (
+		kParamEnvAtkA, "Envelope Attack A",
+		juce::NormalisableRange<float> (kEnvTimeMin, kEnvTimeMax, 0.1f, 0.35f),
+		kEnvTimeDefault));
+	layout.add (std::make_unique<juce::AudioParameterFloat> (
+		kParamEnvRlsA, "Envelope Release A",
+		juce::NormalisableRange<float> (kEnvTimeMin, kEnvTimeMax, 0.1f, 0.35f),
+		kEnvTimeDefault));
 	layout.add (std::make_unique<juce::AudioParameterBool> (
 		kParamRvsA, "Reverse A", false));
 	layout.add (std::make_unique<juce::AudioParameterBool> (
@@ -632,9 +665,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout CABTRAudioProcessor::createP
 		kParamChaosSpdFilterA, "Chaos Filter Speed A",
 		juce::NormalisableRange<float> (kChaosSpdMin, kChaosSpdMax, 0.01f, 0.3f), kChaosSpdDefault));
 	layout.add (std::make_unique<juce::AudioParameterChoice> (
-		kParamModeInA, "Mode In A", juce::StringArray { "L+R", "MID", "SIDE" }, kModeDefault));
+		kParamModeInA, "Mode In A", juce::StringArray { "L+R", "M/S", "MID", "SIDE" }, kModeDefault));
 	layout.add (std::make_unique<juce::AudioParameterChoice> (
-		kParamModeOutA, "Mode Out A", juce::StringArray { "L+R", "MID", "SIDE" }, kModeDefault));
+		kParamModeOutA, "Mode Out A", juce::StringArray { "L+R", "M/S", "MID", "SIDE" }, kModeDefault));
 	layout.add (std::make_unique<juce::AudioParameterChoice> (
 		kParamSumBusA, "Sum Bus A", juce::StringArray { "ST", "->M", "->S" }, kSumBusDefault));
 	layout.add (std::make_unique<juce::AudioParameterChoice> (
@@ -649,6 +682,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout CABTRAudioProcessor::createP
 	// ============================================================================
 	layout.add (std::make_unique<juce::AudioParameterBool> (
 		kParamEnableB, "Enable B", false));
+	layout.add (std::make_unique<juce::AudioParameterChoice> (
+		kParamLoaderTypeB, "Loader Type B", juce::StringArray { "CLEAN", "IR" }, kLoaderTypeDefault));
 	layout.add (std::make_unique<juce::AudioParameterFloat> (
 		kParamHpFreqB, "HP Freq B", 
 		juce::NormalisableRange<float> (kFilterFreqMin, kFilterFreqMax, 0.01f, 0.35f),
@@ -692,9 +727,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout CABTRAudioProcessor::createP
 		juce::NormalisableRange<float> (kSizeMin, kSizeMax, 0.01f, 0.5f), 
 		kSizeDefault));
 	layout.add (std::make_unique<juce::AudioParameterFloat> (
-		kParamDelayB, "Delay B",
-		juce::NormalisableRange<float> (kDelayMin, kDelayMax, 0.001f, 0.25f),
-		kDelayDefault));
+		kParamOffsetB, "Offset B",
+		juce::NormalisableRange<float> (kOffsetMin, kOffsetMax, 0.001f, 0.25f),
+		kOffsetDefault));
 	layout.add (std::make_unique<juce::AudioParameterFloat> (
 		kParamPanB, "Pan B", kPanMin, kPanMax, kPanDefault));
 	layout.add (std::make_unique<juce::AudioParameterFloat> (
@@ -711,7 +746,17 @@ juce::AudioProcessorValueTreeState::ParameterLayout CABTRAudioProcessor::createP
 	layout.add (std::make_unique<juce::AudioParameterBool> (
 		kParamInvB, "Invert B", false));
 	layout.add (std::make_unique<juce::AudioParameterBool> (
-		kParamNormB, "Normalize B", false));
+		kParamNormB, "Normalize B", true));
+	layout.add (std::make_unique<juce::AudioParameterBool> (
+		kParamEnvB, "Envelope B", false));
+	layout.add (std::make_unique<juce::AudioParameterFloat> (
+		kParamEnvAtkB, "Envelope Attack B",
+		juce::NormalisableRange<float> (kEnvTimeMin, kEnvTimeMax, 0.1f, 0.35f),
+		kEnvTimeDefault));
+	layout.add (std::make_unique<juce::AudioParameterFloat> (
+		kParamEnvRlsB, "Envelope Release B",
+		juce::NormalisableRange<float> (kEnvTimeMin, kEnvTimeMax, 0.1f, 0.35f),
+		kEnvTimeDefault));
 	layout.add (std::make_unique<juce::AudioParameterBool> (
 		kParamRvsB, "Reverse B", false));
 	layout.add (std::make_unique<juce::AudioParameterBool> (
@@ -770,9 +815,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout CABTRAudioProcessor::createP
 		kParamChaosSpdFilterB, "Chaos Filter Speed B",
 		juce::NormalisableRange<float> (kChaosSpdMin, kChaosSpdMax, 0.01f, 0.3f), kChaosSpdDefault));
 	layout.add (std::make_unique<juce::AudioParameterChoice> (
-		kParamModeInB, "Mode In B", juce::StringArray { "L+R", "MID", "SIDE" }, kModeDefault));
+		kParamModeInB, "Mode In B", juce::StringArray { "L+R", "M/S", "MID", "SIDE" }, kModeDefault));
 	layout.add (std::make_unique<juce::AudioParameterChoice> (
-		kParamModeOutB, "Mode Out B", juce::StringArray { "L+R", "MID", "SIDE" }, kModeDefault));
+		kParamModeOutB, "Mode Out B", juce::StringArray { "L+R", "M/S", "MID", "SIDE" }, kModeDefault));
 	layout.add (std::make_unique<juce::AudioParameterChoice> (
 		kParamSumBusB, "Sum Bus B", juce::StringArray { "ST", "->M", "->S" }, kSumBusDefault));
 	layout.add (std::make_unique<juce::AudioParameterChoice> (
@@ -787,6 +832,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout CABTRAudioProcessor::createP
 	// ============================================================================
 	layout.add (std::make_unique<juce::AudioParameterBool> (
 		kParamEnableC, "Enable C", false));
+	layout.add (std::make_unique<juce::AudioParameterChoice> (
+		kParamLoaderTypeC, "Loader Type C", juce::StringArray { "CLEAN", "IR" }, kLoaderTypeDefault));
 	layout.add (std::make_unique<juce::AudioParameterFloat> (
 		kParamHpFreqC, "HP Freq C", 
 		juce::NormalisableRange<float> (kFilterFreqMin, kFilterFreqMax, 0.01f, 0.35f),
@@ -830,9 +877,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout CABTRAudioProcessor::createP
 		juce::NormalisableRange<float> (kSizeMin, kSizeMax, 0.01f, 0.5f), 
 		kSizeDefault));
 	layout.add (std::make_unique<juce::AudioParameterFloat> (
-		kParamDelayC, "Delay C",
-		juce::NormalisableRange<float> (kDelayMin, kDelayMax, 0.001f, 0.25f),
-		kDelayDefault));
+		kParamOffsetC, "Offset C",
+		juce::NormalisableRange<float> (kOffsetMin, kOffsetMax, 0.001f, 0.25f),
+		kOffsetDefault));
 	layout.add (std::make_unique<juce::AudioParameterFloat> (
 		kParamPanC, "Pan C", kPanMin, kPanMax, kPanDefault));
 	layout.add (std::make_unique<juce::AudioParameterFloat> (
@@ -849,7 +896,17 @@ juce::AudioProcessorValueTreeState::ParameterLayout CABTRAudioProcessor::createP
 	layout.add (std::make_unique<juce::AudioParameterBool> (
 		kParamInvC, "Invert C", false));
 	layout.add (std::make_unique<juce::AudioParameterBool> (
-		kParamNormC, "Normalize C", false));
+		kParamNormC, "Normalize C", true));
+	layout.add (std::make_unique<juce::AudioParameterBool> (
+		kParamEnvC, "Envelope C", false));
+	layout.add (std::make_unique<juce::AudioParameterFloat> (
+		kParamEnvAtkC, "Envelope Attack C",
+		juce::NormalisableRange<float> (kEnvTimeMin, kEnvTimeMax, 0.1f, 0.35f),
+		kEnvTimeDefault));
+	layout.add (std::make_unique<juce::AudioParameterFloat> (
+		kParamEnvRlsC, "Envelope Release C",
+		juce::NormalisableRange<float> (kEnvTimeMin, kEnvTimeMax, 0.1f, 0.35f),
+		kEnvTimeDefault));
 	layout.add (std::make_unique<juce::AudioParameterBool> (
 		kParamRvsC, "Reverse C", false));
 	layout.add (std::make_unique<juce::AudioParameterBool> (
@@ -908,9 +965,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout CABTRAudioProcessor::createP
 		kParamChaosSpdFilterC, "Chaos Filter Speed C",
 		juce::NormalisableRange<float> (kChaosSpdMin, kChaosSpdMax, 0.01f, 0.3f), kChaosSpdDefault));
 	layout.add (std::make_unique<juce::AudioParameterChoice> (
-		kParamModeInC, "Mode In C", juce::StringArray { "L+R", "MID", "SIDE" }, kModeDefault));
+		kParamModeInC, "Mode In C", juce::StringArray { "L+R", "M/S", "MID", "SIDE" }, kModeDefault));
 	layout.add (std::make_unique<juce::AudioParameterChoice> (
-		kParamModeOutC, "Mode Out C", juce::StringArray { "L+R", "MID", "SIDE" }, kModeDefault));
+		kParamModeOutC, "Mode Out C", juce::StringArray { "L+R", "M/S", "MID", "SIDE" }, kModeDefault));
 	layout.add (std::make_unique<juce::AudioParameterChoice> (
 		kParamSumBusC, "Sum Bus C", juce::StringArray { "ST", "->M", "->S" }, kSumBusDefault));
 	layout.add (std::make_unique<juce::AudioParameterChoice> (
@@ -984,12 +1041,24 @@ juce::AudioProcessorValueTreeState::ParameterLayout CABTRAudioProcessor::createP
 		juce::ParameterID { kParamUiFxTail, 1 }, "UI FX Tail", false,
 		juce::AudioParameterBoolAttributes().withAutomatable (false)));
 
+	layout.add (std::make_unique<juce::AudioParameterBool> (
+		juce::ParameterID { kParamUiIoFx, 1 }, "UI I/O FX", true,
+		juce::AudioParameterBoolAttributes().withAutomatable (false)));
+
 	layout.add (std::make_unique<juce::AudioParameterInt> (
 		juce::ParameterID { kParamUiColor0, 1 }, "UI Color 0", 0, 0xFFFFFF, 0x00FF00,
 		juce::AudioParameterIntAttributes().withAutomatable (false)));
 
 	layout.add (std::make_unique<juce::AudioParameterInt> (
 		juce::ParameterID { kParamUiColor1, 1 }, "UI Color 1", 0, 0xFFFFFF, 0x000000,
+		juce::AudioParameterIntAttributes().withAutomatable (false)));
+
+	layout.add (std::make_unique<juce::AudioParameterInt> (
+		juce::ParameterID { kParamUiColor2, 1 }, "UI Color 2", 0, 0xFFFFFF, 0x0000FF,
+		juce::AudioParameterIntAttributes().withAutomatable (false)));
+
+	layout.add (std::make_unique<juce::AudioParameterInt> (
+		juce::ParameterID { kParamUiColor3, 1 }, "UI Color 3", 0, 0xFFFFFF, 0xFF0000,
 		juce::AudioParameterIntAttributes().withAutomatable (false)));
 
 	return layout;
@@ -1036,7 +1105,7 @@ void CABTRAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 	stateB.posFilter.prepare (spec);
 	stateC.posFilter.prepare (spec);
 	
-	// Prepare delay lines
+	// Prepare offset lines
 	stateA.delayLine.prepare (spec);
 	stateB.delayLine.prepare (spec);
 	stateC.delayLine.prepare (spec);
@@ -1052,7 +1121,7 @@ void CABTRAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 	stateC.dryDelayLine.reset();
 	globalDryDelayLine.reset();
 	
-	// Prepare delay smoothing (50ms ramp)
+	// Prepare offset smoothing (50ms ramp)
 	stateA.smoothedDelay.reset (sampleRate, 0.05); // 50ms ramp
 	stateB.smoothedDelay.reset (sampleRate, 0.05);
 	stateC.smoothedDelay.reset (sampleRate, 0.05);
@@ -1071,7 +1140,7 @@ void CABTRAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 	// Prepare temp buffers (pre-allocated for audio thread)
 	// Use generous size to handle hosts that send variable/larger blocks
 	// (e.g. FL Studio). Runtime guard in processBlock handles anything larger.
-	const int bufAlloc = juce::jmax (samplesPerBlock, 32768);
+	const int bufAlloc = juce::jmax (samplesPerBlock, kRtWorkBufferMaxSamples);
 	tempBufferA.setSize (2, bufAlloc);
 	tempBufferB.setSize (2, bufAlloc);
 	tempBufferC.setSize (2, bufAlloc);
@@ -1084,6 +1153,9 @@ void CABTRAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 	// Cache raw parameter pointers (avoids hash-table lookup every processBlock)
 	pEnableA = parameters.getRawParameterValue (kParamEnableA);
 	pEnableB = parameters.getRawParameterValue (kParamEnableB);
+	pLoaderTypeA = parameters.getRawParameterValue (kParamLoaderTypeA);
+	pLoaderTypeB = parameters.getRawParameterValue (kParamLoaderTypeB);
+	pLoaderTypeC = parameters.getRawParameterValue (kParamLoaderTypeC);
 	pRoute   = parameters.getRawParameterValue (kParamRoute);
 	pMix     = parameters.getRawParameterValue (kParamMix);
 	pInput   = parameters.getRawParameterValue (kParamInput);
@@ -1108,7 +1180,7 @@ void CABTRAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 	pExpScHpSlopeA = parameters.getRawParameterValue (kParamExpScHpSlopeA);
 	pExpScLpSlopeA = parameters.getRawParameterValue (kParamExpScLpSlopeA);
 	pExpScGainA = parameters.getRawParameterValue (kParamExpScGainA);
-	pDelayA  = parameters.getRawParameterValue (kParamDelayA);
+	pOffsetA  = parameters.getRawParameterValue (kParamOffsetA);
 	pPanA    = parameters.getRawParameterValue (kParamPanA);
 	pFredA   = parameters.getRawParameterValue (kParamFredA);
 	pPosA    = parameters.getRawParameterValue (kParamPosA);
@@ -1136,7 +1208,7 @@ void CABTRAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 	pExpScHpSlopeB = parameters.getRawParameterValue (kParamExpScHpSlopeB);
 	pExpScLpSlopeB = parameters.getRawParameterValue (kParamExpScLpSlopeB);
 	pExpScGainB = parameters.getRawParameterValue (kParamExpScGainB);
-	pDelayB  = parameters.getRawParameterValue (kParamDelayB);
+	pOffsetB  = parameters.getRawParameterValue (kParamOffsetB);
 	pPanB    = parameters.getRawParameterValue (kParamPanB);
 	pFredB   = parameters.getRawParameterValue (kParamFredB);
 	pPosB    = parameters.getRawParameterValue (kParamPosB);
@@ -1187,7 +1259,7 @@ void CABTRAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 	pExpScHpSlopeC = parameters.getRawParameterValue (kParamExpScHpSlopeC);
 	pExpScLpSlopeC = parameters.getRawParameterValue (kParamExpScLpSlopeC);
 	pExpScGainC = parameters.getRawParameterValue (kParamExpScGainC);
-	pDelayC    = parameters.getRawParameterValue (kParamDelayC);
+	pOffsetC    = parameters.getRawParameterValue (kParamOffsetC);
 	pPanC      = parameters.getRawParameterValue (kParamPanC);
 	pFredC     = parameters.getRawParameterValue (kParamFredC);
 	pPosC      = parameters.getRawParameterValue (kParamPosC);
@@ -1225,12 +1297,17 @@ void CABTRAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 	matchLastBellFreqHz_ = 1000.0f;
 	matchLastBellGainDb_ = 0.0f;
 	matchLastBellQ_ = 1.0f;
+	matchLastBell2FreqHz_ = 2200.0f;
+	matchLastBell2GainDb_ = 0.0f;
+	matchLastBell2Q_ = 0.7f;
 	matchLowState1_[0] = matchLowState1_[1] = 0.0f;
 	matchLowState2_[0] = matchLowState2_[1] = 0.0f;
 	matchHighState1_[0] = matchHighState1_[1] = 0.0f;
 	matchHighState2_[0] = matchHighState2_[1] = 0.0f;
 	matchBellState1_[0] = matchBellState1_[1] = 0.0f;
 	matchBellState2_[0] = matchBellState2_[1] = 0.0f;
+	matchBell2State1_[0] = matchBell2State1_[1] = 0.0f;
+	matchBell2State2_[0] = matchBell2State2_[1] = 0.0f;
 	tiltB0_ = tiltTargetB0_ = 1.0f;
 	tiltB1_ = tiltTargetB1_ = 0.0f;
 	tiltA1_ = tiltTargetA1_ = 0.0f;
@@ -1249,6 +1326,11 @@ void CABTRAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 	matchBellB2_ = matchBellTargetB2_ = 0.0f;
 	matchBellA1_ = matchBellTargetA1_ = 0.0f;
 	matchBellA2_ = matchBellTargetA2_ = 0.0f;
+	matchBell2B0_ = matchBell2TargetB0_ = 1.0f;
+	matchBell2B1_ = matchBell2TargetB1_ = 0.0f;
+	matchBell2B2_ = matchBell2TargetB2_ = 0.0f;
+	matchBell2A1_ = matchBell2TargetA1_ = 0.0f;
+	matchBell2A2_ = matchBell2TargetA2_ = 0.0f;
 
 	// Reset wet NORM AGC state
 	normPeakFollower_  = 0.0f;
@@ -1293,8 +1375,10 @@ void CABTRAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 		state.lastInGain = gainFaderDecibelsToGain (inDb);
 		state.lastOutGain = gainFaderDecibelsToGain (outDb);
 		state.lastMix = mixVal;
-		state.lastPosGain = 1.0f - juce::jlimit (0.0f, 1.0f, posVal) * 0.5f;
-		state.distanceWet = posVal > 0.01f ? 1.0f : 0.0f;
+		const float posAmount = juce::jlimit (0.0f, 1.0f, posVal);
+		const float distanceWetNorm = juce::jlimit (0.0f, 1.0f, posAmount / 0.01f);
+		state.lastPosGain = 1.0f - posAmount * 0.5f;
+		state.distanceWet = distanceWetNorm * distanceWetNorm * (3.0f - 2.0f * distanceWetNorm);
 	};
 
 	initLoaderSmoothing (stateA, loadRelaxed (pInA, 0.0f), loadRelaxed (pOutA, 0.0f),
@@ -1367,7 +1451,7 @@ void CABTRAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 
 void CABTRAudioProcessor::releaseResources()
 {
-	// Reset delay lines
+	// Reset offset lines
 	stateA.delayLine.reset();
 	stateB.delayLine.reset();
 	stateC.delayLine.reset();
@@ -1419,8 +1503,9 @@ bool CABTRAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) co
 //    - Range: 25%-400% (shrink to expand cab size)
 //
 // 3. MODE PROCESSING: Mid/Side conversion
-//    - MID = (L+R) / sqrt(2)  - preserves RMS energy
-//    - SIDE = (L-R) / sqrt(2)
+//    - M/S encodes stereo as M=(L+R)*0.5 and S=(L-R)*0.5
+//    - MID = (L+R) * 0.5  - keeps mono/mid sources at the same level
+//    - SIDE = (L-R) * 0.5 - keeps side sources at the same level
 //    - L+R = standard stereo pass-through
 //
 // 4. ROUTING:
@@ -1447,7 +1532,7 @@ static inline void injectMSBus (float l, float r, int bus,
 
 void CABTRAudioProcessor::applyMidSideInputMode (juce::AudioBuffer<float>& buf, int modeVal, int nSamples)
 {
-	if ((modeVal == 1 || modeVal == 2) && buf.getNumChannels() >= 2)
+	if (modeVal >= 1 && modeVal <= 3 && buf.getNumChannels() >= 2)
 	{
 		auto* L = buf.getWritePointer (0);
 		auto* R = buf.getWritePointer (1);
@@ -1455,14 +1540,19 @@ void CABTRAudioProcessor::applyMidSideInputMode (juce::AudioBuffer<float>& buf, 
 		{
 			const float l = L[i];
 			const float r = R[i];
-			if (modeVal == 1) // MID = (L+R) / sqrt(2)
+			if (modeVal == 1) // M/S encode, gain-transparent with M/S output
 			{
-				const float mid = (l + r) * kSqrt2Over2;
+				L[i] = (l + r) * 0.5f;
+				R[i] = (l - r) * 0.5f;
+			}
+			else if (modeVal == 2) // MID = (L+R) * 0.5
+			{
+				const float mid = (l + r) * 0.5f;
 				L[i] = R[i] = mid;
 			}
-			else // SIDE = (L-R) / sqrt(2)
+			else // SIDE = (L-R) * 0.5
 			{
-				const float side = (l - r) * kSqrt2Over2;
+				const float side = (l - r) * 0.5f;
 				L[i] = R[i] = side;
 			}
 		}
@@ -1485,33 +1575,47 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 	if (numSamples == 0)
 		return;
 
-	// Resize work buffers to match actual block size each call.
-	// avoidReallocating=true keeps existing allocation if big enough (zero-alloc path).
-	// This is CRITICAL: the temp buffers must report the correct numSamples so that
-	// processLoader (which reads buffer.getNumSamples()) only processes valid data.
-	// Without this, stale data beyond numSamples creates a feedback loop.
+	// Keep work buffers logically matched to the current block without reallocating
+	// in normal use. The rare fallback preserves behaviour for oversized host blocks.
+	auto ensureWorkBuffer = [numSamples] (juce::AudioBuffer<float>& work, int channels)
+	{
+		jassert (work.getNumChannels() >= channels);
+		jassert (work.getNumSamples() >= numSamples);
+		work.setSize (channels, numSamples, false, false, true);
+	};
 	{
 		const int nc = buffer.getNumChannels();
-		tempBufferA.setSize  (nc, numSamples, false, false, true);
-		tempBufferB.setSize  (nc, numSamples, false, false, true);
-		tempBufferC.setSize  (nc, numSamples, false, false, true);
-		globalDryBuffer.setSize (nc, numSamples, false, false, true);
-		loaderDryBuffer.setSize (nc, numSamples, false, false, true);
-		stateA.distanceDryBuffer.setSize (nc, numSamples, false, false, true);
-		stateB.distanceDryBuffer.setSize (nc, numSamples, false, false, true);
-		stateC.distanceDryBuffer.setSize (nc, numSamples, false, false, true);
+		ensureWorkBuffer (tempBufferA, nc);
+		ensureWorkBuffer (tempBufferB, nc);
+		ensureWorkBuffer (tempBufferC, nc);
+		ensureWorkBuffer (globalDryBuffer, nc);
+		ensureWorkBuffer (loaderDryBuffer, nc);
+		ensureWorkBuffer (stateA.distanceDryBuffer, nc);
+		ensureWorkBuffer (stateB.distanceDryBuffer, nc);
+		ensureWorkBuffer (stateC.distanceDryBuffer, nc);
 	}
 
 	// Get global parameters (cached pointers - relaxed atomic, no hash lookup)
 	const bool enableA = loadRelaxedBool (pEnableA);
 	const bool enableB = loadRelaxedBool (pEnableB);
 	const bool enableC = loadRelaxedBool (pEnableC);
+	const int loaderTypeA = juce::jlimit (kLoaderTypeClean, kLoaderTypeIr,
+	                                      loadRelaxedInt (pLoaderTypeA, kLoaderTypeDefault));
+	const int loaderTypeB = juce::jlimit (kLoaderTypeClean, kLoaderTypeIr,
+	                                      loadRelaxedInt (pLoaderTypeB, kLoaderTypeDefault));
+	const int loaderTypeC = juce::jlimit (kLoaderTypeClean, kLoaderTypeIr,
+	                                      loadRelaxedInt (pLoaderTypeC, kLoaderTypeDefault));
+	const bool cleanA = loaderTypeA == kLoaderTypeClean;
+	const bool cleanB = loaderTypeB == kLoaderTypeClean;
+	const bool cleanC = loaderTypeC == kLoaderTypeClean;
 
-	// A loader is "active" only if enabled AND has an IR loaded.
-	// Enabled without IR = transparent pass-through (no silence).
-	const bool activeA = enableA && stateA.impulseResponse.getNumSamples() > 0;
-	const bool activeB = enableB && stateB.impulseResponse.getNumSamples() > 0;
-	const bool activeC = enableC && stateC.impulseResponse.getNumSamples() > 0;
+	// IR mode needs a loaded impulse; CLEAN mode is a valid transparent branch.
+	const bool activeA = enableA && (cleanA || stateA.impulseResponse.getNumSamples() > 0);
+	const bool activeB = enableB && (cleanB || stateB.impulseResponse.getNumSamples() > 0);
+	const bool activeC = enableC && (cleanC || stateC.impulseResponse.getNumSamples() > 0);
+	const bool irActiveA = enableA && ! cleanA && stateA.impulseResponse.getNumSamples() > 0;
+	const bool irActiveB = enableB && ! cleanB && stateB.impulseResponse.getNumSamples() > 0;
+	const bool irActiveC = enableC && ! cleanC && stateC.impulseResponse.getNumSamples() > 0;
 
 	const int route = loadRelaxedInt (pRoute);
 	const float globalMix = loadRelaxed (pMix);
@@ -1548,9 +1652,9 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 	const float mixA = loadRelaxed (pMixA);
 	const float mixB = loadRelaxed (pMixB);
 	const float mixC = loadRelaxed (pMixC);
-	const float delayA = loadRelaxed (pDelayA);
-	const float delayB = loadRelaxed (pDelayB);
-	const float delayC = loadRelaxed (pDelayC);
+	const float offsetA = loadRelaxed (pOffsetA);
+	const float offsetB = loadRelaxed (pOffsetB);
+	const float offsetC = loadRelaxed (pOffsetC);
 	const bool wetPathAudible = std::abs (globalWetEnd) > kMixBypassEps
 	                         || std::abs (lastGlobalWetMix_) > kMixBypassEps;
 	const bool wetHasActiveLoader =
@@ -1563,6 +1667,7 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 	for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
 		buffer.applyGainRamp (ch, 0, numSamples, lastInputGain_, inputGain);
 	lastInputGain_ = inputGain;
+	updateMeterPeak (globalInputMeterPeak_, measureBufferPeak (buffer, numSamples));
 
 	// DIAGNOSTIC LOG (throttled ~1s)
 #if CABTR_DSP_DEBUG_LOG
@@ -1617,18 +1722,19 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 	// Capture dry signal AFTER input gain, but BEFORE any loader processing
 	// Used for global MIX: dry is unaffected by convolution, filters, mode, etc.
 	const bool dryAlignMode = dryAlignRuntimeActive_.load (std::memory_order_acquire);
-	auto loaderDryAlignSamples = [&] (const IRLoaderState& state, bool active, float loaderMix, float delayMs) noexcept
+	auto loaderDryAlignSamples = [&] (const IRLoaderState& state, bool active, bool cleanMode, float loaderMix, float offsetMs) noexcept
 	{
 		if (! dryAlignMode || ! active || loaderMix <= kMixBypassEps)
 			return 0.0f;
 
-		const float delaySamples = delayMs * 0.001f * static_cast<float> (currentSampleRate);
-		return juce::jmax (0.0f, state.irDryAnchorSamples.load() + delaySamples);
+		const float delaySamples = offsetMs * 0.001f * static_cast<float> (currentSampleRate);
+		const float irAnchorSamples = cleanMode ? 0.0f : state.irDryAnchorSamples.load();
+		return juce::jmax (0.0f, irAnchorSamples + delaySamples);
 	};
 
-	const float dryAlignSamplesA = loaderDryAlignSamples (stateA, activeA, mixA, delayA);
-	const float dryAlignSamplesB = loaderDryAlignSamples (stateB, activeB, mixB, delayB);
-	const float dryAlignSamplesC = loaderDryAlignSamples (stateC, activeC, mixC, delayC);
+	const float dryAlignSamplesA = loaderDryAlignSamples (stateA, activeA, cleanA, mixA, offsetA);
+	const float dryAlignSamplesB = loaderDryAlignSamples (stateB, activeB, cleanB, mixB, offsetB);
+	const float dryAlignSamplesC = loaderDryAlignSamples (stateC, activeC, cleanC, mixC, offsetC);
 
 	auto averageDryAlignBranches = [] (float a, bool hasA, float b, bool hasB, float c, bool hasC) noexcept
 	{
@@ -2041,7 +2147,7 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 	{
 		const int matchProfile = loadRelaxedInt (pMatch);
 
-		if (matchProfile != 0) // 0 = None
+		if (matchProfile != 0 && (irActiveA || irActiveB || irActiveC)) // 0 = None
 		{
 			const float targetSlope = kTargetSlopes[juce::jlimit (0, kNumTargetSlopes - 1, matchProfile)];
 
@@ -2049,25 +2155,33 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 			// PARALLEL averages active branch slopes; loader MIX scales each IR
 			// contribution so 0% wet behaves as a flat branch for MATCH purposes.
 			const float combinedSlope = computeCombinedMatchSlope (route,
-			                                                       stateA, activeA, mixA,
-			                                                       stateB, activeB, mixB,
-			                                                       stateC, activeC, mixC);
+			                                                       stateA, irActiveA, mixA,
+			                                                       stateB, irActiveB, mixB,
+			                                                       stateC, irActiveC, mixC);
 			const float combinedLowResidual = computeCombinedMatchLowResidual (route,
-			                                                                  stateA, activeA, mixA,
-			                                                                  stateB, activeB, mixB,
-			                                                                  stateC, activeC, mixC);
+			                                                                  stateA, irActiveA, mixA,
+			                                                                  stateB, irActiveB, mixB,
+			                                                                  stateC, irActiveC, mixC);
 			const float combinedHighResidual = computeCombinedMatchHighResidual (route,
-			                                                                    stateA, activeA, mixA,
-			                                                                    stateB, activeB, mixB,
-			                                                                    stateC, activeC, mixC);
+			                                                                    stateA, irActiveA, mixA,
+			                                                                    stateB, irActiveB, mixB,
+			                                                                    stateC, irActiveC, mixC);
 			float bellFreqHz = 1000.0f;
 			float bellGainDb = 0.0f;
 			float bellQ = 1.0f;
 			computeCombinedMatchBell (route,
-			                          stateA, activeA, mixA,
-			                          stateB, activeB, mixB,
-			                          stateC, activeC, mixC,
+			                          stateA, irActiveA, mixA,
+			                          stateB, irActiveB, mixB,
+			                          stateC, irActiveC, mixC,
 			                          bellFreqHz, bellGainDb, bellQ);
+			float bell2FreqHz = 2200.0f;
+			float bell2GainDb = 0.0f;
+			float bell2Q = 0.7f;
+			computeCombinedMatchBell2 (route,
+			                           stateA, irActiveA, mixA,
+			                           stateB, irActiveB, mixB,
+			                           stateC, irActiveC, mixC,
+			                           bell2FreqHz, bell2GainDb, bell2Q);
 
 			// Compensating slope: what tilt we need to get from measured -> target
 			const float compensatingSlope = targetSlope - combinedSlope;
@@ -2081,7 +2195,10 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 				|| std::abs (highCompDb - matchLastHighDb_) > 0.05f
 				|| std::abs (bellGainDb - matchLastBellGainDb_) > 0.05f
 				|| std::abs (bellFreqHz - matchLastBellFreqHz_) > 5.0f
-				|| std::abs (bellQ - matchLastBellQ_) > 0.02f)
+				|| std::abs (bellQ - matchLastBellQ_) > 0.02f
+				|| std::abs (bell2GainDb - matchLastBell2GainDb_) > 0.05f
+				|| std::abs (bell2FreqHz - matchLastBell2FreqHz_) > 5.0f
+				|| std::abs (bell2Q - matchLastBell2Q_) > 0.02f)
 			{
 				tiltLastProfile_ = matchProfile;
 				tiltLastSlope_ = compensatingSlope;
@@ -2090,6 +2207,9 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 				matchLastBellFreqHz_ = bellFreqHz;
 				matchLastBellGainDb_ = bellGainDb;
 				matchLastBellQ_ = bellQ;
+				matchLastBell2FreqHz_ = bell2FreqHz;
+				matchLastBell2GainDb_ = bell2GainDb;
+				matchLastBell2Q_ = bell2Q;
 				computeMatchTiltShelfCoeffs (getSampleRate(), compensatingSlope,
 				                            tiltTargetB0_, tiltTargetB1_, tiltTargetA1_);
 				computeMatchShelfCoeffs (getSampleRate(), 250.0f, lowCompDb, false,
@@ -2101,6 +2221,9 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 				computeMatchBellCoeffs (getSampleRate(), bellFreqHz, bellGainDb, bellQ,
 				                        matchBellTargetB0_, matchBellTargetB1_, matchBellTargetB2_,
 				                        matchBellTargetA1_, matchBellTargetA2_);
+				computeMatchBellCoeffs (getSampleRate(), bell2FreqHz, bell2GainDb, bell2Q,
+				                        matchBell2TargetB0_, matchBell2TargetB1_, matchBell2TargetB2_,
+				                        matchBell2TargetA1_, matchBell2TargetA2_);
 			}
 
 			// Smooth coefficients towards target (~30ms ramp) to avoid zipper noise
@@ -2115,12 +2238,15 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 				float lowS1 = matchLowState1_[ch], lowS2 = matchLowState2_[ch];
 				float highS1 = matchHighState1_[ch], highS2 = matchHighState2_[ch];
 				float bellS1 = matchBellState1_[ch], bellS2 = matchBellState2_[ch];
+				float bell2S1 = matchBell2State1_[ch], bell2S2 = matchBell2State2_[ch];
 				float lb0 = matchLowB0_, lb1 = matchLowB1_, lb2 = matchLowB2_, la1 = matchLowA1_, la2 = matchLowA2_;
 				float hb0 = matchHighB0_, hb1 = matchHighB1_, hb2 = matchHighB2_, ha1 = matchHighA1_, ha2 = matchHighA2_;
 				float bb0 = matchBellB0_, bb1 = matchBellB1_, bb2 = matchBellB2_, ba1 = matchBellA1_, ba2 = matchBellA2_;
+				float b2b0 = matchBell2B0_, b2b1 = matchBell2B1_, b2b2 = matchBell2B2_, b2a1 = matchBell2A1_, b2a2 = matchBell2A2_;
 				const float ltb0 = matchLowTargetB0_, ltb1 = matchLowTargetB1_, ltb2 = matchLowTargetB2_, lta1 = matchLowTargetA1_, lta2 = matchLowTargetA2_;
 				const float htb0 = matchHighTargetB0_, htb1 = matchHighTargetB1_, htb2 = matchHighTargetB2_, hta1 = matchHighTargetA1_, hta2 = matchHighTargetA2_;
 				const float btb0 = matchBellTargetB0_, btb1 = matchBellTargetB1_, btb2 = matchBellTargetB2_, bta1 = matchBellTargetA1_, bta2 = matchBellTargetA2_;
+				const float b2tb0 = matchBell2TargetB0_, b2tb1 = matchBell2TargetB1_, b2tb2 = matchBell2TargetB2_, b2ta1 = matchBell2TargetA1_, b2ta2 = matchBell2TargetA2_;
 
 				for (int i = 0; i < numSamples; ++i)
 				{
@@ -2142,6 +2268,11 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 					bb2 += (btb2 - bb2) * smoothCoeff;
 					ba1 += (bta1 - ba1) * smoothCoeff;
 					ba2 += (bta2 - ba2) * smoothCoeff;
+					b2b0 += (b2tb0 - b2b0) * smoothCoeff;
+					b2b1 += (b2tb1 - b2b1) * smoothCoeff;
+					b2b2 += (b2tb2 - b2b2) * smoothCoeff;
+					b2a1 += (b2ta1 - b2a1) * smoothCoeff;
+					b2a2 += (b2ta2 - b2a2) * smoothCoeff;
 
 					const float x = data[i];
 					float y = b0 * x + s;
@@ -2158,7 +2289,10 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 					const float bellY = bb0 * y + bellS1;
 					bellS1 = bb1 * y - ba1 * bellY + bellS2;
 					bellS2 = bb2 * y - ba2 * bellY;
-					y = bellY;
+					const float bell2Y = b2b0 * bellY + bell2S1;
+					bell2S1 = b2b1 * bellY - b2a1 * bell2Y + bell2S2;
+					bell2S2 = b2b2 * bellY - b2a2 * bell2Y;
+					y = bell2Y;
 					data[i] = y;
 				}
 				tiltState_[ch] = s;
@@ -2168,6 +2302,8 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 				matchHighState2_[ch] = highS2;
 				matchBellState1_[ch] = bellS1;
 				matchBellState2_[ch] = bellS2;
+				matchBell2State1_[ch] = bell2S1;
+				matchBell2State2_[ch] = bell2S2;
 			}
 			// Store smoothed coefficients for next block
 			const float blendFactor = 1.0f - std::pow (1.0f - smoothCoeff, static_cast<float> (numSamples));
@@ -2189,6 +2325,11 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 			matchBellB2_ += (matchBellTargetB2_ - matchBellB2_) * blendFactor;
 			matchBellA1_ += (matchBellTargetA1_ - matchBellA1_) * blendFactor;
 			matchBellA2_ += (matchBellTargetA2_ - matchBellA2_) * blendFactor;
+			matchBell2B0_ += (matchBell2TargetB0_ - matchBell2B0_) * blendFactor;
+			matchBell2B1_ += (matchBell2TargetB1_ - matchBell2B1_) * blendFactor;
+			matchBell2B2_ += (matchBell2TargetB2_ - matchBell2B2_) * blendFactor;
+			matchBell2A1_ += (matchBell2TargetA1_ - matchBell2A1_) * blendFactor;
+			matchBell2A2_ += (matchBell2TargetA2_ - matchBell2A2_) * blendFactor;
 		}
 		else
 		{
@@ -2202,6 +2343,8 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 				matchHighState2_[0] = matchHighState2_[1] = 0.0f;
 				matchBellState1_[0] = matchBellState1_[1] = 0.0f;
 				matchBellState2_[0] = matchBellState2_[1] = 0.0f;
+				matchBell2State1_[0] = matchBell2State1_[1] = 0.0f;
+				matchBell2State2_[0] = matchBell2State2_[1] = 0.0f;
 				tiltLastProfile_ = 0;
 				tiltLastSlope_ = 0.0f;
 				matchLastLowDb_ = 0.0f;
@@ -2209,6 +2352,9 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 				matchLastBellFreqHz_ = 1000.0f;
 				matchLastBellGainDb_ = 0.0f;
 				matchLastBellQ_ = 1.0f;
+				matchLastBell2FreqHz_ = 2200.0f;
+				matchLastBell2GainDb_ = 0.0f;
+				matchLastBell2Q_ = 0.7f;
 				tiltB0_ = tiltTargetB0_ = 1.0f;
 				tiltB1_ = tiltTargetB1_ = 0.0f;
 				tiltA1_ = tiltTargetA1_ = 0.0f;
@@ -2227,6 +2373,11 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 				matchBellB2_ = matchBellTargetB2_ = 0.0f;
 				matchBellA1_ = matchBellTargetA1_ = 0.0f;
 				matchBellA2_ = matchBellTargetA2_ = 0.0f;
+				matchBell2B0_ = matchBell2TargetB0_ = 1.0f;
+				matchBell2B1_ = matchBell2TargetB1_ = 0.0f;
+				matchBell2B2_ = matchBell2TargetB2_ = 0.0f;
+				matchBell2A1_ = matchBell2TargetA1_ = 0.0f;
+				matchBell2A2_ = matchBell2TargetA2_ = 0.0f;
 			}
 		}
 	}
@@ -2370,6 +2521,8 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 			if (std::abs (matchHighState2_[ch]) < kDnr) matchHighState2_[ch] = 0.0f;
 			if (std::abs (matchBellState1_[ch]) < kDnr) matchBellState1_[ch] = 0.0f;
 			if (std::abs (matchBellState2_[ch]) < kDnr) matchBellState2_[ch] = 0.0f;
+			if (std::abs (matchBell2State1_[ch]) < kDnr) matchBell2State1_[ch] = 0.0f;
+			if (std::abs (matchBell2State2_[ch]) < kDnr) matchBell2State2_[ch] = 0.0f;
 		}
 		if (std::abs (dcBlockX_[0])  < kDnr) dcBlockX_[0]  = 0.0f;
 		if (std::abs (dcBlockX_[1])  < kDnr) dcBlockX_[1]  = 0.0f;
@@ -2382,6 +2535,7 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 	for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
 		buffer.applyGainRamp (ch, 0, numSamples, lastOutputGain_, outputGain);
 	lastOutputGain_ = outputGain;
+	updateMeterPeak (globalOutputMeterPeak_, measureBufferPeak (buffer, numSamples));
 
 	// Post-prepare fade-in: suppress convolver/filter warmup transients
 	if (fadeInSamplesRemaining_ > 0)
@@ -2469,6 +2623,9 @@ struct MatchSpectralProfile
 	float bellFreqHz = 1000.0f;
 	float bellGainDb = 0.0f;
 	float bellQ = 1.0f;
+	float bell2FreqHz = 2200.0f;
+	float bell2GainDb = 0.0f;
+	float bell2Q = 0.7f;
 };
 
 static float computeIRDominantAnchorSamples (const juce::AudioBuffer<float>& ir) noexcept
@@ -2639,6 +2796,9 @@ static MatchSpectralProfile computeIRMatchSpectralProfile (const juce::AudioBuff
 	profile.lowResidualDb = juce::jlimit (-12.0f, 12.0f, averageResidual (120.0, 350.0));
 	profile.highResidualDb = juce::jlimit (-12.0f, 12.0f, averageResidual (3200.0, 8000.0));
 
+	double primaryLeftHz = -1.0;
+	double primaryRightHz = -1.0;
+
 	if (strongestBand >= 0 && strongestAbsResidual >= 1.25f)
 	{
 		const auto& b = residualBands[strongestBand];
@@ -2664,10 +2824,40 @@ static MatchSpectralProfile computeIRMatchSpectralProfile (const juce::AudioBuff
 				break;
 		}
 
+		primaryLeftHz = leftHz;
+		primaryRightHz = rightHz;
 		const double bandwidthOct = juce::jmax (0.25, std::log2 (rightHz / juce::jmax (20.0, leftHz)));
 		profile.bellFreqHz = static_cast<float> (juce::jlimit (100.0, 8000.0, b.centerHz));
 		profile.bellGainDb = juce::jlimit (-6.0f, 6.0f, -b.residualDb * 0.60f);
 		profile.bellQ = juce::jlimit (0.25f, 1.0f, static_cast<float> (1.0 / bandwidthOct));
+	}
+
+	int secondaryBand = -1;
+	float secondaryAbsResidual = 0.0f;
+	for (int band = 0; band < numResidualBands; ++band)
+	{
+		const auto& b = residualBands[band];
+		const bool overlapsPrimary = primaryLeftHz >= 0.0
+			&& b.centerHz >= primaryLeftHz * 0.85
+			&& b.centerHz <= primaryRightHz * 1.18;
+		if (overlapsPrimary)
+			continue;
+
+		const float absResidual = std::abs (b.residualDb);
+		if (absResidual > secondaryAbsResidual)
+		{
+			secondaryAbsResidual = absResidual;
+			secondaryBand = band;
+		}
+	}
+
+	if (secondaryBand >= 0 && secondaryAbsResidual >= 1.0f)
+	{
+		const auto& b = residualBands[secondaryBand];
+		const double bandwidthOct = juce::jmax (0.35, std::log2 (b.highHz / juce::jmax (20.0, b.lowHz)));
+		profile.bell2FreqHz = static_cast<float> (juce::jlimit (120.0, 7500.0, b.centerHz));
+		profile.bell2GainDb = juce::jlimit (-4.0f, 4.0f, -b.residualDb * 0.45f);
+		profile.bell2Q = juce::jlimit (0.25f, 1.1f, static_cast<float> (1.0 / bandwidthOct));
 	}
 
 	return profile;
@@ -2839,6 +3029,87 @@ static void computeCombinedMatchBell (int route,
 	}
 }
 
+static void computeCombinedMatchBell2 (int route,
+                                       const CABTRAudioProcessor::IRLoaderState& stateA, bool activeA, float mixA,
+                                       const CABTRAudioProcessor::IRLoaderState& stateB, bool activeB, float mixB,
+                                       const CABTRAudioProcessor::IRLoaderState& stateC, bool activeC, float mixC,
+                                       float& outFreqHz, float& outGainDb, float& outQ) noexcept
+{
+	outGainDb = juce::jlimit (-4.0f, 4.0f,
+	                          computeCombinedMatchValue (route,
+	                                                     stateA.irBell2GainDb.load(), activeA, mixA,
+	                                                     stateB.irBell2GainDb.load(), activeB, mixB,
+	                                                     stateC.irBell2GainDb.load(), activeC, mixC));
+	outFreqHz = 2200.0f;
+	outQ = 0.7f;
+
+	if (std::abs (outGainDb) < 0.05f)
+		return;
+
+	float weightSum = 0.0f;
+	float logFreqSum = 0.0f;
+	float qSum = 0.0f;
+	auto addBell = [&] (const CABTRAudioProcessor::IRLoaderState& state, bool active, float mix) noexcept
+	{
+		if (! active)
+			return;
+
+		const float wet = juce::jlimit (0.0f, 1.0f, mix);
+		const float gain = state.irBell2GainDb.load() * wet;
+		const float weight = std::abs (gain);
+		if (weight < 0.05f)
+			return;
+
+		const float freq = juce::jlimit (120.0f, 7500.0f, state.irBell2FreqHz.load());
+		const float q = juce::jlimit (0.25f, 1.1f, state.irBell2Q.load());
+		weightSum += weight;
+		logFreqSum += std::log (freq) * weight;
+		qSum += q * weight;
+	};
+
+	addBell (stateA, activeA, mixA);
+	addBell (stateB, activeB, mixB);
+	addBell (stateC, activeC, mixC);
+
+	if (weightSum > 0.0f)
+	{
+		outFreqHz = juce::jlimit (120.0f, 7500.0f, static_cast<float> (std::exp (logFreqSum / weightSum)));
+		outQ = juce::jlimit (0.25f, 1.1f, qSum / weightSum);
+	}
+}
+
+//==============================================================================
+void CABTRAudioProcessor::clearImpulseResponse (IRLoaderState& state)
+{
+	state.convolution.reset();
+	state.impulseResponse.setSize (0, 0);
+	state.alignmentImpulseResponse.setSize (0, 0);
+	state.currentFilePath.clear();
+	state.needsUpdate.store (false);
+	state.irSlopeDbPerOct.store (0.0f);
+	state.irLowResidualDb.store (0.0f);
+	state.irHighResidualDb.store (0.0f);
+	state.irBellFreqHz.store (1000.0f);
+	state.irBellGainDb.store (0.0f);
+	state.irBellQ.store (1.0f);
+	state.irBell2FreqHz.store (2200.0f);
+	state.irBell2GainDb.store (0.0f);
+	state.irBell2Q.store (0.7f);
+	state.irDryAnchorSamples.store (0.0f);
+	state.pendingSize = state.lastSize.load();
+	state.pendingInv = state.lastInv.load();
+	state.pendingNorm = state.lastNorm.load();
+	state.pendingEnv = state.lastEnv.load();
+	state.pendingRvs = state.lastRvs.load();
+	state.pendingStart = state.lastStart.load();
+	state.pendingEnd = state.lastEnd.load();
+	state.pendingEnvAtk = state.lastEnvAtk.load();
+	state.pendingEnvRls = state.lastEnvRls.load();
+	state.pendingReso = state.lastReso.load();
+	state.lastChangeTime = 0;
+	state.lastReloadTime = 0;
+}
+
 //==============================================================================
 void CABTRAudioProcessor::loadImpulseResponse (IRLoaderState& state, const juce::String& filePath)
 {
@@ -2867,21 +3138,28 @@ void CABTRAudioProcessor::loadImpulseResponse (IRLoaderState& state, const juce:
 
 	const juce::int64 totalFileSamples = reader->lengthInSamples;
 	const double sr = reader->sampleRate;
+	if (totalFileSamples <= 0 || sr <= 0.0)
+		return;
 
-	// Compute the actual sample range we need from the file
+	// Compute the actual sample range we need from the file. Keep at least
+	// 64 readable samples whenever the source file contains them; very short
+	// files are padded later by the existing post-size minimum-length guard.
+	constexpr juce::int64 kMinReadSamples = 64;
+	const juce::int64 availableMinRead = juce::jmin (kMinReadSamples, totalFileSamples);
 	juce::int64 readStart = static_cast<juce::int64> (startMs_pre * 0.001 * sr);
 	juce::int64 readEnd = static_cast<juce::int64> (endMs_pre * 0.001 * sr);
-	readStart = juce::jlimit<juce::int64> (0, totalFileSamples, readStart);
-	readEnd = juce::jlimit<juce::int64> (readStart + 64, totalFileSamples, readEnd);
+	readStart = juce::jlimit<juce::int64> (0, juce::jmax<juce::int64> (0, totalFileSamples - availableMinRead), readStart);
+	readEnd = juce::jmax (readEnd, readStart + availableMinRead);
+	readEnd = juce::jlimit<juce::int64> (readStart + availableMinRead, totalFileSamples, readEnd);
 
 	// Add margin for size < 1.0 (stretching needs more source samples)
 	// size=0.25 means we need 4x more source samples than output
 	const float safeSize = juce::jmax (0.25f, size_pre);
-	const juce::int64 sizeMargin = (safeSize < 1.0f) ? static_cast<juce ::int64> ((readEnd - readStart) * (1.0f / safeSize - 1.0f)) + 64
+	const juce::int64 sizeMargin = (safeSize < 1.0f) ? static_cast<juce::int64> ((readEnd - readStart) * (1.0f / safeSize - 1.0f)) + kMinReadSamples
 	    : 0;
 	readEnd = juce::jmin (readEnd + sizeMargin, totalFileSamples);
 
-	const auto samplesToRead = readEnd - readStart;
+	const auto samplesToRead = juce::jmax<juce::int64> (1, readEnd - readStart);
 
 	// Read only the needed range from file
 	juce::AudioBuffer<float> tempIR;
@@ -2897,6 +3175,9 @@ void CABTRAudioProcessor::loadImpulseResponse (IRLoaderState& state, const juce:
 	const char* sizeParam = pickParam (kParamSizeA, kParamSizeB, kParamSizeC);
 	const char* invParam = pickParam (kParamInvA, kParamInvB, kParamInvC);
 	const char* normParam = pickParam (kParamNormA, kParamNormB, kParamNormC);
+	const char* envParam = pickParam (kParamEnvA, kParamEnvB, kParamEnvC);
+	const char* envAtkParam = pickParam (kParamEnvAtkA, kParamEnvAtkB, kParamEnvAtkC);
+	const char* envRlsParam = pickParam (kParamEnvRlsA, kParamEnvRlsB, kParamEnvRlsC);
 	const char* rvsParam = pickParam (kParamRvsA, kParamRvsB, kParamRvsC);
 	const char* resoParam = pickParam (kParamResoA, kParamResoB, kParamResoC);
 	
@@ -2905,6 +3186,9 @@ void CABTRAudioProcessor::loadImpulseResponse (IRLoaderState& state, const juce:
 	const float size = parameters.getRawParameterValue (sizeParam)->load();
 	const bool invert = parameters.getRawParameterValue (invParam)->load() > 0.5f;
 	const bool normalize = parameters.getRawParameterValue (normParam)->load() > 0.5f;
+	const bool envelope = parameters.getRawParameterValue (envParam)->load() > 0.5f;
+	const float envAtkMs = parameters.getRawParameterValue (envAtkParam)->load();
+	const float envRlsMs = parameters.getRawParameterValue (envRlsParam)->load();
 	const bool reverse = parameters.getRawParameterValue (rvsParam)->load() > 0.5f;
 	const float reso = parameters.getRawParameterValue (resoParam)->load();
 	
@@ -3046,38 +3330,53 @@ void CABTRAudioProcessor::loadImpulseResponse (IRLoaderState& state, const juce:
 		              + "% (k=" + juce::String (k, 2)
 		              + ", refLen=" + juce::String (resoReferenceLength) + ")");
 	}
-	
+
 	// Apply INVERT if enabled (multiply all samples by -1)
 	if (invert)
 	{
 		for (int ch = 0; ch < state.impulseResponse.getNumChannels(); ++ch)
 			state.impulseResponse.applyGain (ch, 0, finalLength, -1.0f);
 	}
-	
-	// Apply NORMALIZE if enabled (peak normalization to -18dBFS)
-	// Industry standard for cab IR comparison: consistent perceived loudness
-	// -18dBFS peak with max +24dB boost prevents ear-splitting gains on quiet tail regions
+
+	// Apply NORMALIZE if enabled.
+	// Hybrid peak + energy normalization: peak remains the safety ceiling, while
+	// L2 energy prevents ENV/START/END from over-boosting when they remove a spike.
 	if (normalize && finalLength > 10)
 	{
 		float maxLevel = 0.0f;
+		double sumSquares = 0.0;
 		for (int ch = 0; ch < state.impulseResponse.getNumChannels(); ++ch)
 		{
+			const float* data = state.impulseResponse.getReadPointer (ch);
 			const float mag = state.impulseResponse.getMagnitude (ch, 0, finalLength);
 			maxLevel = std::max (maxLevel, mag);
+			for (int i = 0; i < finalLength; ++i)
+				sumSquares += static_cast<double> (data[i]) * static_cast<double> (data[i]);
 		}
 		
-		constexpr float kNormTarget = 0.1259f; // -18dBFS peak
-		constexpr float kMaxBoost = kMaxNormBoost; // +18dB max (industry standard)
+		constexpr float kNormTargetPeak = 0.1259f; // -18dBFS peak ceiling
+		constexpr float kNormTargetRms = 0.0316228f; // -30dBFS broadband energy reference
+		constexpr float kNormReferenceSamplesAt48k = 4096.0f;
+		constexpr float kMaxBoost = kMaxNormBoost; // +18dB max
 		
 		// Apply normalization if there's actual signal (> -60dB)
 		if (maxLevel > 0.001f) // -60dB threshold (stricter than before)
 		{
-			const float normGain = kNormTarget / maxLevel;
+			const int numCh = juce::jmax (1, state.impulseResponse.getNumChannels());
+			const float energy = static_cast<float> (std::sqrt (sumSquares / static_cast<double> (numCh)));
+			const float srScale = static_cast<float> (std::sqrt (reader->sampleRate / 48000.0));
+			const float targetEnergy = kNormTargetRms * std::sqrt (kNormReferenceSamplesAt48k) * srScale;
+			const float peakGain = kNormTargetPeak / maxLevel;
+			const float energyGain = energy > 0.000001f ? targetEnergy / energy : peakGain;
+			const float normGain = juce::jmin (peakGain, energyGain);
 			const float safeGain = juce::jlimit (0.01f, kMaxBoost, normGain);
 			state.impulseResponse.applyGain (safeGain);
 			
-			LOG_IR_EVENT ("NORMALIZE applied: maxLevel=" + juce::String (maxLevel, 6) + 
-			              " -> target -18dBFS, gain=" + juce::String (safeGain, 2) + "x (" + 
+			LOG_IR_EVENT ("NORMALIZE applied: peak=" + juce::String (maxLevel, 6)
+			              + ", energy=" + juce::String (energy, 6)
+			              + ", peakGain=" + juce::String (peakGain, 2)
+			              + "x, energyGain=" + juce::String (energyGain, 2)
+			              + "x, applied=" + juce::String (safeGain, 2) + "x (" +
 			              juce::String (juce::Decibels::gainToDecibels (safeGain), 1) + "dB)");
 		}
 		else
@@ -3085,7 +3384,7 @@ void CABTRAudioProcessor::loadImpulseResponse (IRLoaderState& state, const juce:
 			LOG_IR_EVENT ("NORMALIZE skipped: signal too quiet (maxLevel=" + juce::String (maxLevel, 6) + ", threshold=-60dB)");
 		}
 	}
-	
+
 	// Apply REVERSE if enabled (reverse sample order)
 	if (reverse)
 	{
@@ -3097,21 +3396,85 @@ void CABTRAudioProcessor::loadImpulseResponse (IRLoaderState& state, const juce:
 		LOG_IR_EVENT ("REVERSE applied to IR");
 	}
 
+	// ALIGN/MATCH analysis intentionally ignores ENV. ENV is an audible fade over the
+	// prepared IR, not part of the phase/anchor fingerprint used by auto-align.
+	state.alignmentImpulseResponse.makeCopyOf (state.impulseResponse, true);
+
+	if (envelope && finalLength > 1 && (envAtkMs > 0.0f || envRlsMs > 0.0f))
+	{
+		const double irSampleRate = reader->sampleRate;
+		const auto samplesFromMs = [irSampleRate] (float ms) noexcept
+		{
+			return static_cast<int> (std::round (juce::jmax (0.0f, ms) * 0.001f * irSampleRate));
+		};
+
+		int attackSamples = juce::jlimit (0, finalLength, samplesFromMs (envAtkMs));
+		int releaseSamples = juce::jlimit (0, finalLength, samplesFromMs (envRlsMs));
+		if (attackSamples + releaseSamples > finalLength)
+			releaseSamples = juce::jmax (0, finalLength - attackSamples);
+
+		const auto smoothStep = [] (float x) noexcept
+		{
+			x = juce::jlimit (0.0f, 1.0f, x);
+			return x * x * (3.0f - 2.0f * x);
+		};
+
+		for (int ch = 0; ch < state.impulseResponse.getNumChannels(); ++ch)
+		{
+			float* data = state.impulseResponse.getWritePointer (ch);
+			if (attackSamples > 1)
+			{
+				const float invAttack = 1.0f / static_cast<float> (attackSamples - 1);
+				for (int i = 0; i < attackSamples; ++i)
+					data[i] *= smoothStep (static_cast<float> (i) * invAttack);
+			}
+			else if (attackSamples == 1)
+			{
+				data[0] = 0.0f;
+			}
+
+			if (releaseSamples > 1)
+			{
+				const float invRelease = 1.0f / static_cast<float> (releaseSamples - 1);
+				const int start = finalLength - releaseSamples;
+				for (int i = 0; i < releaseSamples; ++i)
+					data[start + i] *= 1.0f - smoothStep (static_cast<float> (i) * invRelease);
+			}
+			else if (releaseSamples == 1)
+			{
+				data[finalLength - 1] = 0.0f;
+			}
+		}
+
+		const float appliedAtkMs = static_cast<float> (attackSamples) / static_cast<float> (reader->sampleRate) * 1000.0f;
+		const float appliedRlsMs = static_cast<float> (releaseSamples) / static_cast<float> (reader->sampleRate) * 1000.0f;
+		juce::ignoreUnused (appliedAtkMs, appliedRlsMs);
+		LOG_IR_EVENT ("ENV applied post-normalize: atk=" + juce::String (appliedAtkMs, 1)
+		              + "ms, rls=" + juce::String (appliedRlsMs, 1)
+		              + "ms, max=" + juce::String (finalLength / reader->sampleRate * 1000.0, 1) + "ms");
+	}
+
 	// Measure broad spectral profile for adaptive MATCH EQ.
-	const auto matchProfile = computeIRMatchSpectralProfile (state.impulseResponse, reader->sampleRate);
+	const auto matchProfile = computeIRMatchSpectralProfile (state.alignmentImpulseResponse, reader->sampleRate);
 	state.irSlopeDbPerOct.store (matchProfile.slopeDbPerOct);
 	state.irLowResidualDb.store (matchProfile.lowResidualDb);
 	state.irHighResidualDb.store (matchProfile.highResidualDb);
 	state.irBellFreqHz.store (matchProfile.bellFreqHz);
 	state.irBellGainDb.store (matchProfile.bellGainDb);
 	state.irBellQ.store (matchProfile.bellQ);
-	state.irDryAnchorSamples.store (computeIRDominantAnchorSamples (state.impulseResponse));
+	state.irBell2FreqHz.store (matchProfile.bell2FreqHz);
+	state.irBell2GainDb.store (matchProfile.bell2GainDb);
+	state.irBell2Q.store (matchProfile.bell2Q);
+	state.irDryAnchorSamples.store (computeIRDominantAnchorSamples (state.alignmentImpulseResponse));
 	LOG_IR_EVENT ("IR spectral profile: slope=" + juce::String (matchProfile.slopeDbPerOct, 2)
 	              + " dB/oct low=" + juce::String (matchProfile.lowResidualDb, 2)
 	              + " dB high=" + juce::String (matchProfile.highResidualDb, 2)
 	              + " dB bell=" + juce::String (matchProfile.bellGainDb, 2)
 	              + " dB @" + juce::String (matchProfile.bellFreqHz, 1)
 	              + " Hz Q=" + juce::String (matchProfile.bellQ, 2)
+	              + " bell2=" + juce::String (matchProfile.bell2GainDb, 2)
+	              + " dB @" + juce::String (matchProfile.bell2FreqHz, 1)
+	              + " Hz Q=" + juce::String (matchProfile.bell2Q, 2)
 	              + " dryAnchor=" + juce::String (state.irDryAnchorSamples.load(), 1)
 	              + " samples");
 
@@ -3128,17 +3491,23 @@ void CABTRAudioProcessor::loadImpulseResponse (IRLoaderState& state, const juce:
 	state.lastSize.store (size);
 	state.lastInv.store (invert);
 	state.lastNorm.store (normalize);
+	state.lastEnv.store (envelope);
 	state.lastRvs.store (reverse);
 	state.lastStart.store (startMs);
 	state.lastEnd.store (endMs);
+	state.lastEnvAtk.store (envAtkMs);
+	state.lastEnvRls.store (envRlsMs);
 	state.lastReso.store (reso);
 
 	state.pendingSize = size;
 	state.pendingInv = invert;
 	state.pendingNorm = normalize;
+	state.pendingEnv = envelope;
 	state.pendingRvs = reverse;
 	state.pendingStart = startMs;
 	state.pendingEnd = endMs;
+	state.pendingEnvAtk = envAtkMs;
+	state.pendingEnvRls = envRlsMs;
 	state.pendingReso = reso;
 
 	state.currentFilePath = filePath;
@@ -3151,7 +3520,9 @@ void CABTRAudioProcessor::loadImpulseResponse (IRLoaderState& state, const juce:
 	     juce::String (finalLength / reader->sampleRate * 1000.0, 1) + "ms)" +
 	     ", size=" + juce::String (size, 2) +
 	     ", inv=" + juce::String (invert ? 1 : 0) + ", rvs=" + juce::String (reverse ? 1 : 0) +
-	     ", norm=" + juce::String (normalize ? 1 : 0));
+	     ", norm=" + juce::String (normalize ? 1 : 0) +
+	     ", env=" + juce::String (envelope ? 1 : 0) +
+	     ", atk=" + juce::String (envAtkMs, 1) + "ms, rls=" + juce::String (envRlsMs, 1) + "ms");
 }
 
 //==============================================================================
@@ -3328,9 +3699,9 @@ bool CABTRAudioProcessor::exportCombinedIR (double targetSampleRate,
 	const int filterPosA = static_cast<int> (pFilterPosA->load());
 	const int filterPosB = static_cast<int> (pFilterPosB->load());
 	const int filterPosC = static_cast<int> (pFilterPosC->load());
-	const float delayA = pDelayA->load();
-	const float delayB = pDelayB->load();
-	const float delayC = pDelayC->load();
+	const float offsetA = pOffsetA->load();
+	const float offsetB = pOffsetB->load();
+	const float offsetC = pOffsetC->load();
 
 	// Need at least one enabled loader with an IR
 	const bool hasA = enableA && stateA.impulseResponse.getNumSamples() > 0;
@@ -3362,17 +3733,17 @@ bool CABTRAudioProcessor::exportCombinedIR (double targetSampleRate,
 	const int irLenB = hasB ? stateB.impulseResponse.getNumSamples() : 0;
 	const int irLenC = hasC ? stateC.impulseResponse.getNumSamples() : 0;
 	const bool dryAlignMode = dryAlignRuntimeActive_.load (std::memory_order_acquire);
-	auto loaderDryAlignSamples = [&] (const IRLoaderState& state, bool active, float loaderMix, float delayMs) noexcept
+	auto loaderDryAlignSamples = [&] (const IRLoaderState& state, bool active, float loaderMix, float offsetMs) noexcept
 	{
 		if (! dryAlignMode || ! active || loaderMix <= 1.0e-4f)
 			return 0.0f;
 
-		const float delaySamples = delayMs * 0.001f * static_cast<float> (workingSR);
+		const float delaySamples = offsetMs * 0.001f * static_cast<float> (workingSR);
 		return juce::jmax (0.0f, state.irDryAnchorSamples.load() + delaySamples);
 	};
-	const float dryAlignSamplesA = loaderDryAlignSamples (stateA, hasA, mixA, delayA);
-	const float dryAlignSamplesB = loaderDryAlignSamples (stateB, hasB, mixB, delayB);
-	const float dryAlignSamplesC = loaderDryAlignSamples (stateC, hasC, mixC, delayC);
+	const float dryAlignSamplesA = loaderDryAlignSamples (stateA, hasA, mixA, offsetA);
+	const float dryAlignSamplesB = loaderDryAlignSamples (stateB, hasB, mixB, offsetB);
+	const float dryAlignSamplesC = loaderDryAlignSamples (stateC, hasC, mixC, offsetC);
 
 	auto averageDryAlignBranches = [] (float a, bool hasA_, float b, bool hasB_, float c, bool hasC_) noexcept
 	{
@@ -3447,13 +3818,13 @@ bool CABTRAudioProcessor::exportCombinedIR (double targetSampleRate,
 		workingLen = juce::jmax (branchBLen, branchCLen);
 	}
 
-	// Add headroom for delay
-	const float maxDelayMs = juce::jmax (
-		hasA ? std::abs (pDelayA->load()) : 0.0f,
+	// Add headroom for offset
+	const float maxOffsetMs = juce::jmax (
+		hasA ? std::abs (pOffsetA->load()) : 0.0f,
 		juce::jmax (
-			hasB ? std::abs (pDelayB->load()) : 0.0f,
-			hasC ? std::abs (pDelayC->load()) : 0.0f));
-	workingLen += static_cast<int> (maxDelayMs * 0.001 * workingSR) + 1;
+			hasB ? std::abs (pOffsetB->load()) : 0.0f,
+			hasC ? std::abs (pOffsetC->load()) : 0.0f));
+	workingLen += static_cast<int> (maxOffsetMs * 0.001 * workingSR) + 1;
 	workingLen = juce::jmin (workingLen, maxWorkingSamples);
 
 	auto convolveExistingPath = [&] (juce::AudioBuffer<float>& path, const juce::AudioBuffer<float>& ir) -> void
@@ -4026,6 +4397,14 @@ bool CABTRAudioProcessor::exportCombinedIR (double targetSampleRate,
 			                          stateB, hasB, mixB,
 			                          stateC, hasC, mixC,
 			                          bellFreqHz, bellGainDb, bellQ);
+			float bell2FreqHz = 2200.0f;
+			float bell2GainDb = 0.0f;
+			float bell2Q = 0.7f;
+			computeCombinedMatchBell2 (route,
+			                           stateA, hasA, mixA,
+			                           stateB, hasB, mixB,
+			                           stateC, hasC, mixC,
+			                           bell2FreqHz, bell2GainDb, bell2Q);
 
 			const float compensatingSlope = targetSlope - combinedSlope;
 			const float lowCompDb = juce::jlimit (-4.0f, 4.0f, -combinedLowResidual * 0.65f);
@@ -4039,6 +4418,9 @@ bool CABTRAudioProcessor::exportCombinedIR (double targetSampleRate,
 			             + " bell=" + juce::String (bellGainDb, 3)
 			             + "@" + juce::String (bellFreqHz, 1)
 			             + "Hz Q=" + juce::String (bellQ, 3)
+			             + " bell2=" + juce::String (bell2GainDb, 3)
+			             + "@" + juce::String (bell2FreqHz, 1)
+			             + "Hz Q=" + juce::String (bell2Q, 3)
 			             + " slopeA=" + juce::String (stateA.irSlopeDbPerOct.load(), 3)
 			             + " slopeB=" + juce::String (stateB.irSlopeDbPerOct.load(), 3)
 			             + " slopeC=" + juce::String (stateC.irSlopeDbPerOct.load(), 3)
@@ -4110,6 +4492,30 @@ bool CABTRAudioProcessor::exportCombinedIR (double targetSampleRate,
 				LOG_IR_EVENT ("MATCH: APPLYING bell " + juce::String (bellGainDb, 3)
 				             + " dB @" + juce::String (bellFreqHz, 1)
 				             + " Hz Q=" + juce::String (bellQ, 3));
+
+				for (int ch = 0; ch < result.getNumChannels(); ++ch)
+				{
+					auto* data = result.getWritePointer (ch);
+					float s1 = 0.0f, s2 = 0.0f;
+					for (int i = 0; i < numSamples; ++i)
+					{
+						const float x = data[i];
+						const float y = bb0 * x + s1;
+						s1 = bb1 * x - ba1 * y + s2;
+						s2 = bb2 * x - ba2 * y;
+						data[i] = y;
+					}
+				}
+			}
+
+			if (std::abs (bell2GainDb) >= 0.05f)
+			{
+				float bb0, bb1, bb2, ba1, ba2;
+				computeMatchBellCoeffs (workingSR, bell2FreqHz, bell2GainDb, bell2Q, bb0, bb1, bb2, ba1, ba2);
+
+				LOG_IR_EVENT ("MATCH: APPLYING bell2 " + juce::String (bell2GainDb, 3)
+				             + " dB @" + juce::String (bell2FreqHz, 1)
+				             + " Hz Q=" + juce::String (bell2Q, 3));
 
 				for (int ch = 0; ch < result.getNumChannels(); ++ch)
 				{
@@ -4476,7 +4882,7 @@ void CABTRAudioProcessor::offlineProcessLoaderEffects (juce::AudioBuffer<float>&
 	                                    (int) pick (pHpSlopeA, pHpSlopeB, pHpSlopeC)->load());
 	const int   lpSlope = juce::jlimit (kFilterSlopeMin, kFilterSlopeMax,
 	                                    (int) pick (pLpSlopeA, pLpSlopeB, pLpSlopeC)->load());
-	const float delayMs = pick (pDelayA, pDelayB, pDelayC)->load();
+	const float offsetMs = pick (pOffsetA, pOffsetB, pOffsetC)->load();
 	const float pan = pick (pPanA, pPanB, pPanC)->load();
 	const float fred = pick (pFredA, pFredB, pFredC)->load();
 	const float pos = pick (pPosA, pPosB, pPosC)->load();
@@ -4490,7 +4896,7 @@ void CABTRAudioProcessor::offlineProcessLoaderEffects (juce::AudioBuffer<float>&
 	             + " hpFreq=" + juce::String (hpFreq, 1) + " hpSlope=" + juce::String (hpSlope)
 	             + " lpOn=" + juce::String ((int) lpOn)
 	             + " lpFreq=" + juce::String (lpFreq, 1) + " lpSlope=" + juce::String (lpSlope)
-	             + " delay=" + juce::String (delayMs, 2) + " pan=" + juce::String (pan, 3)
+	             + " offset=" + juce::String (offsetMs, 2) + " pan=" + juce::String (pan, 3)
 	             + " fred=" + juce::String (fred, 3) + " pos=" + juce::String (pos, 3)
 	             + " outDb=" + juce::String (outDb, 2)
 	             + " tiltDb=" + juce::String (tiltDb, 2)
@@ -4609,9 +5015,9 @@ void CABTRAudioProcessor::offlineProcessLoaderEffects (juce::AudioBuffer<float>&
 	}
 
 	// DELAY (offline: using DelayLine with linear interpolation to match realtime)
-	if (delayMs > 0.1f)
+	if (offsetMs > 0.1f)
 	{
-		const float delaySamples = delayMs * 0.001f * static_cast<float> (sampleRate);
+		const float delaySamples = offsetMs * 0.001f * static_cast<float> (sampleRate);
 		const int maxDelay = static_cast<int> (delaySamples) + 2;
 		if (maxDelay > 0 && maxDelay < numSamples)
 		{
@@ -4695,7 +5101,7 @@ void CABTRAudioProcessor::offlineProcessLoaderEffects (juce::AudioBuffer<float>&
 // CPU OPTIMIZATIONS:
 // - Zero allocations en audio thread
 // - Cached filter coefficients (solo recalcula si cambia parameter)
-// - ANGLE: minimal 7-sample delay (comb filter for off-axis simulation)
+// - ANGLE: minimal 7-sample offset (comb filter for off-axis simulation)
 // - SIMD operations donde sea posible
 // - Distance as exponential LPF + gain attenuation
 // - Timer debounce: no reload during slider drag
@@ -4972,9 +5378,15 @@ void CABTRAudioProcessor::processLoader (IRLoaderState& state,
 {
 	const int numSamples = buffer.getNumSamples();
 	const int numChannels = buffer.getNumChannels();
+	auto pick = [&] (std::atomic<float>* a, std::atomic<float>* b, std::atomic<float>* c) -> std::atomic<float>* { return loaderIndex == 0 ? a : (loaderIndex == 1 ? b : c); };
 
-	// EARLY EXIT: No processing if no IR loaded - pass through unchanged
-	if (state.currentFilePath.isEmpty())
+	const int loaderType = juce::jlimit (kLoaderTypeClean, kLoaderTypeIr,
+	                                     loadRelaxedInt (pick (pLoaderTypeA, pLoaderTypeB, pLoaderTypeC), kLoaderTypeDefault));
+	const bool cleanMode = loaderType == kLoaderTypeClean;
+	const float offsetMs = loadRelaxed (pick (pOffsetA, pOffsetB, pOffsetC));
+
+	// EARLY EXIT: No processing if no IR loaded - pass through unchanged.
+	if (! cleanMode && state.currentFilePath.isEmpty())
 	{
 		return;
 	}
@@ -4985,9 +5397,6 @@ void CABTRAudioProcessor::processLoader (IRLoaderState& state,
 	// No parameter change detection needed here on the audio thread.
 
 	// Get runtime parameters (cached pointers - no hash lookup)
-	// loaderIndex: 0=A, 1=B, 2=C
-	auto pick = [&] (std::atomic<float>* a, std::atomic<float>* b, std::atomic<float>* c) -> std::atomic<float>* { return loaderIndex == 0 ? a : (loaderIndex == 1 ? b : c); };
-
 	const float hpFreq = loadRelaxed (pick (pHpFreqA, pHpFreqB, pHpFreqC));
 	const float lpFreq = loadRelaxed (pick (pLpFreqA, pLpFreqB, pLpFreqC));
 	const bool  hpOn   = loadRelaxedBool (pick (pHpOnA,   pHpOnB,   pHpOnC));
@@ -5012,7 +5421,6 @@ void CABTRAudioProcessor::processLoader (IRLoaderState& state,
 	const int expScLpSlope = juce::jlimit (kFilterSlopeMin, kFilterSlopeMax,
 	                                       loadRelaxedInt (pick (pExpScLpSlopeA, pExpScLpSlopeB, pExpScLpSlopeC), kExpScLpSlopeDefault));
 	const float expScGainDb = loadRelaxed (pick (pExpScGainA, pExpScGainB, pExpScGainC), kExpScGainDefault);
-	const float delayMs = loadRelaxed (pick (pDelayA, pDelayB, pDelayC));
 	const float pan = loadRelaxed (pick (pPanA, pPanB, pPanC));
 	const float fred = loadRelaxed (pick (pFredA, pFredB, pFredC));
 	const float pos = loadRelaxed (pick (pPosA, pPosB, pPosC));
@@ -5035,8 +5443,9 @@ void CABTRAudioProcessor::processLoader (IRLoaderState& state,
 	float variationSizeOffset = 0.0f;
 	float variationAngleOffset = 0.0f;
 	float variationDistanceOffset = 0.0f;
-	advanceVariationState (state, variation, variationSmoothCoeff, numSamples,
-	                       variationSizeOffset, variationAngleOffset, variationDistanceOffset);
+	if (! cleanMode)
+		advanceVariationState (state, variation, variationSmoothCoeff, numSamples,
+		                       variationSizeOffset, variationAngleOffset, variationDistanceOffset);
 
 	// (FRED processing happens after convolution + filters)
 	
@@ -5046,6 +5455,7 @@ void CABTRAudioProcessor::processLoader (IRLoaderState& state,
 		for (int ch = 0; ch < numChannels; ++ch)
 			buffer.applyGainRamp (ch, 0, numSamples, state.lastInGain, inGain);
 		state.lastInGain = inGain;
+		updateMeterPeak (loaderInputMeterPeak_[loaderIndex], measureBufferPeak (buffer, numSamples));
 	}
 
 	// PRE-IR tone positioning. SAT-TR uses filter first when both are PRE.
@@ -5066,6 +5476,7 @@ void CABTRAudioProcessor::processLoader (IRLoaderState& state,
 	applyChaosLoaderBuffer (state, buffer, chaosEnabled, chaosAmt, chaosSpd, chaosParamSmoothCoeff);
 
 	// 2. CONVOLUTION (TwoStageFFTConvolver - head on audio thread, tail on background)
+	if (! cleanMode)
 	{
 		state.convolution.process (buffer);
 
@@ -5089,7 +5500,8 @@ void CABTRAudioProcessor::processLoader (IRLoaderState& state,
 
 	// VAR size lane: tiny realtime cab-size proxy. It never touches the IR SIZE parameter,
 	// so it cannot trigger an impulse reload or convolver swap.
-	applyVariationSizeProxy (state, buffer, variationSizeOffset);
+	if (! cleanMode)
+		applyVariationSizeProxy (state, buffer, variationSizeOffset);
 
 	// 3. OUTPUT GAIN (OUT) - current default keeps OUT before post tilt/filters.
 	{
@@ -5097,6 +5509,7 @@ void CABTRAudioProcessor::processLoader (IRLoaderState& state,
 		for (int ch = 0; ch < numChannels; ++ch)
 			buffer.applyGainRamp (ch, 0, numSamples, state.lastOutGain, outGain);
 		state.lastOutGain = outGain;
+		updateMeterPeak (loaderOutputMeterPeak_[loaderIndex], measureBufferPeak (buffer, numSamples));
 	}
 
 #if CABTR_DSP_DEBUG_LOG
@@ -5135,7 +5548,8 @@ void CABTRAudioProcessor::processLoader (IRLoaderState& state,
 	// 0% = close/bright (no change), 100% = far/dark (HF reduction + volume drop)
 	const float posAmount = juce::jlimit (0.0f, 1.0f, pos + variationDistanceOffset);
 	const float distanceWetStart = state.distanceWet;
-	const float distanceWetEnd = posAmount > 0.01f ? 1.0f : 0.0f;
+	const float distanceWetNorm = juce::jlimit (0.0f, 1.0f, posAmount / 0.01f);
+	const float distanceWetEnd = distanceWetNorm * distanceWetNorm * (3.0f - 2.0f * distanceWetNorm);
 	const bool distanceActive = distanceWetEnd > 0.0f || distanceWetStart > 1.0e-4f;
 	if (distanceActive)
 	{
@@ -5221,13 +5635,13 @@ void CABTRAudioProcessor::processLoader (IRLoaderState& state,
 	}
 	
 	// 6. DELAY: auto-align compensation
-	// Always run the delay stage so the read head can glide cleanly to/from zero
+	// Always run the offset stage so the read head can glide cleanly to/from zero
 	// without a hard bypass click or stale-buffer re-entry.
-	applyDelay (buffer, delayMs, loaderIndex);
+	applyOffset (buffer, offsetMs, loaderIndex);
 	
 	// 7. ANGLE (off-axis mic simulation)
 	// Simulates a second mic at an angle on a guitar cab.
-	// 7-sample circular delay (~0.15ms at 48kHz ~= 5cm path difference).
+	// 7-sample circular offset (~0.15ms at 48kHz ~= 5cm path difference).
 	// First comb null at ~6.8kHz - creates musically useful tonal shaping.
 	// angle=0: pure on-axis (no effect), angle=1: full off-axis blend
 	const float fredStart = state.lastFred;
@@ -5384,6 +5798,11 @@ void CABTRAudioProcessor::resetVariationStateForLoader (IRLoaderState& state, in
 	state.variationAmtSmoothed = 0.0f;
 	state.variationParamSmoothReady = false;
 	state.variationSizeAllpassState[0] = state.variationSizeAllpassState[1] = 0.0f;
+	state.variationSizeCoeffSmoothed = 0.0f;
+	state.variationSizeWetSmoothed = 0.0f;
+	state.variationSizeOffsetSmoothed = 0.0f;
+	state.variationAngleOffsetSmoothed = 0.0f;
+	state.variationDistanceOffsetSmoothed = 0.0f;
 
 	auto resetVariationLane = [] (IRLoaderState::VariationLaneState& lane, juce::int64 seed) noexcept
 	{
@@ -5431,13 +5850,20 @@ void CABTRAudioProcessor::advanceVariationState (IRLoaderState& state, float var
 		return;
 
 	const float target = juce::jlimit (kVariationMin, kVariationMax, variationTarget);
+	const bool offsetsStillAudible = std::abs (state.variationSizeOffsetSmoothed) > 1.0e-6f
+	                              || std::abs (state.variationAngleOffsetSmoothed) > 1.0e-6f
+	                              || std::abs (state.variationDistanceOffsetSmoothed) > 1.0e-6f
+	                              || state.variationSizeWetSmoothed > 1.0e-6f;
 	const bool active = target > 0.0001f
-	                 || (state.variationParamSmoothReady && state.variationAmtSmoothed > 0.0001f);
+	                 || (state.variationParamSmoothReady && state.variationAmtSmoothed > 0.0001f)
+	                 || offsetsStillAudible;
 	if (! active)
 	{
 		state.variationAmtSmoothed = 0.0f;
 		state.variationParamSmoothReady = false;
-		state.variationSizeAllpassState[0] = state.variationSizeAllpassState[1] = 0.0f;
+		state.variationSizeOffsetSmoothed = 0.0f;
+		state.variationAngleOffsetSmoothed = 0.0f;
+		state.variationDistanceOffsetSmoothed = 0.0f;
 		return;
 	}
 
@@ -5507,8 +5933,6 @@ void CABTRAudioProcessor::advanceVariationState (IRLoaderState& state, float var
 	{
 		state.variationAmtSmoothed = 0.0f;
 		state.variationParamSmoothReady = false;
-		state.variationSizeAllpassState[0] = state.variationSizeAllpassState[1] = 0.0f;
-		return;
 	}
 
 	const float finalDepth = depthFromAmount (state.variationAmtSmoothed);
@@ -5524,12 +5948,32 @@ void CABTRAudioProcessor::advanceVariationState (IRLoaderState& state, float var
 	};
 	constexpr float kVariationDepthScale = 4.0f;
 
-	sizeOffset     = blend (correlate (state.variationAir.out, state.variationSize.out),
-	                        correlate (state.variationAirFast.out, state.variationSizeFast.out)) * (0.020f * kVariationDepthScale) * finalDepth; // +/-8%
-	angleOffset    = blend (correlate (state.variationAir.out, state.variationAngle.out),
-	                        correlate (state.variationAirFast.out, state.variationAngleFast.out)) * (0.040f * kVariationDepthScale) * finalDepth; // +/-16%
-	distanceOffset = blend (correlate (state.variationAir.out, state.variationDistance.out),
-	                        correlate (state.variationAirFast.out, state.variationDistanceFast.out)) * (0.020f * kVariationDepthScale) * finalDepth; // +/-8%
+	const float rawSizeOffset = blend (correlate (state.variationAir.out, state.variationSize.out),
+	                                   correlate (state.variationAirFast.out, state.variationSizeFast.out)) * (0.020f * kVariationDepthScale) * finalDepth; // +/-8%
+	const float rawAngleOffset = blend (correlate (state.variationAir.out, state.variationAngle.out),
+	                                    correlate (state.variationAirFast.out, state.variationAngleFast.out)) * (0.040f * kVariationDepthScale) * finalDepth; // +/-16%
+	const float rawDistanceOffset = blend (correlate (state.variationAir.out, state.variationDistance.out),
+	                                       correlate (state.variationAirFast.out, state.variationDistanceFast.out)) * (0.020f * kVariationDepthScale) * finalDepth; // +/-8%
+	const float offsetSmoothCoeff = 1.0f - std::exp (-static_cast<float> (numSamples) / (sr * 0.020f));
+
+	state.variationSizeOffsetSmoothed += (rawSizeOffset - state.variationSizeOffsetSmoothed) * offsetSmoothCoeff;
+	state.variationAngleOffsetSmoothed += (rawAngleOffset - state.variationAngleOffsetSmoothed) * offsetSmoothCoeff;
+	state.variationDistanceOffsetSmoothed += (rawDistanceOffset - state.variationDistanceOffsetSmoothed) * offsetSmoothCoeff;
+
+	sizeOffset = state.variationSizeOffsetSmoothed;
+	angleOffset = state.variationAngleOffsetSmoothed;
+	distanceOffset = state.variationDistanceOffsetSmoothed;
+
+	if (target <= 0.0001f && state.variationAmtSmoothed <= 0.0001f
+	    && std::abs (sizeOffset) <= 1.0e-6f
+	    && std::abs (angleOffset) <= 1.0e-6f
+	    && std::abs (distanceOffset) <= 1.0e-6f)
+	{
+		state.variationParamSmoothReady = false;
+		state.variationSizeOffsetSmoothed = 0.0f;
+		state.variationAngleOffsetSmoothed = 0.0f;
+		state.variationDistanceOffsetSmoothed = 0.0f;
+	}
 }
 
 void CABTRAudioProcessor::applyVariationSizeProxy (IRLoaderState& state,
@@ -5540,26 +5984,55 @@ void CABTRAudioProcessor::applyVariationSizeProxy (IRLoaderState& state,
 	const int chCount = juce::jmin (buffer.getNumChannels(), 2);
 	const float absOffset = std::abs (sizeOffset);
 
-	if (numSamples <= 0 || chCount <= 0 || absOffset <= 1.0e-6f)
+	if (numSamples <= 0 || chCount <= 0)
 		return;
 
-	const float allpassCoeff = juce::jlimit (-0.16f, 0.16f, sizeOffset * 8.0f);
-	const float wet = juce::jlimit (0.0f, 0.16f, absOffset * 8.0f);
+	const float targetCoeff = juce::jlimit (-0.16f, 0.16f, sizeOffset * 8.0f);
+	const float targetWet = juce::jlimit (0.0f, 0.16f, absOffset * 8.0f);
+	if (targetWet <= 1.0e-6f && state.variationSizeWetSmoothed <= 1.0e-6f
+	    && std::abs (state.variationSizeCoeffSmoothed) <= 1.0e-6f)
+		return;
+
+	const float smoothCoeff = 1.0f - std::exp (-1.0f / (juce::jmax (1.0f, static_cast<float> (currentSampleRate)) * 0.010f));
+	const float coeffStart = state.variationSizeCoeffSmoothed;
+	const float wetStart = state.variationSizeWetSmoothed;
+	float coeffEnd = coeffStart;
+	float wetEnd = wetStart;
 
 	for (int ch = 0; ch < chCount; ++ch)
 	{
 		auto* data = buffer.getWritePointer (ch);
 		float z = state.variationSizeAllpassState[ch];
+		float coeff = coeffStart;
+		float wet = wetStart;
 
 		for (int i = 0; i < numSamples; ++i)
 		{
+			coeff += (targetCoeff - coeff) * smoothCoeff;
+			wet += (targetWet - wet) * smoothCoeff;
+
 			const float x = data[i];
-			const float y = -allpassCoeff * x + z;
-			z = x + allpassCoeff * y;
+			const float y = -coeff * x + z;
+			z = x + coeff * y;
 			data[i] = x + (y - x) * wet;
 		}
 
 		state.variationSizeAllpassState[ch] = z;
+		if (ch == 0)
+		{
+			coeffEnd = coeff;
+			wetEnd = wet;
+		}
+	}
+
+	state.variationSizeCoeffSmoothed = coeffEnd;
+	state.variationSizeWetSmoothed = wetEnd;
+
+	if (targetWet <= 1.0e-6f && wetEnd <= 1.0e-6f)
+	{
+		state.variationSizeCoeffSmoothed = 0.0f;
+		state.variationSizeWetSmoothed = 0.0f;
+		state.variationSizeAllpassState[0] = state.variationSizeAllpassState[1] = 0.0f;
 	}
 }
 
@@ -5695,20 +6168,28 @@ void CABTRAudioProcessor::applyExpanderBuffer (IRLoaderState& state, juce::Audio
 
 void CABTRAudioProcessor::applyMidSideOutputMode (juce::AudioBuffer<float>& buf, int modeVal, int nSamples)
 {
-	if ((modeVal == 1 || modeVal == 2) && buf.getNumChannels() >= 2)
+	if (modeVal >= 1 && modeVal <= 3 && buf.getNumChannels() >= 2)
 	{
 		auto* L = buf.getWritePointer (0);
 		auto* R = buf.getWritePointer (1);
 		for (int i = 0; i < nSamples; ++i)
 		{
-			const float mono = (L[i] + R[i]) * 0.5f;
-			if (modeVal == 1) // MID output: dual mono mid
+			if (modeVal == 1) // M/S decode
 			{
+				const float mid = L[i];
+				const float side = R[i];
+				L[i] = mid + side;
+				R[i] = mid - side;
+			}
+			else if (modeVal == 2) // MID output: dual mono mid
+			{
+				const float mono = (L[i] + R[i]) * 0.5f;
 				L[i] = mono;
 				R[i] = mono;
 			}
 			else // SIDE output: stereo-encoded side
 			{
+				const float mono = (L[i] + R[i]) * 0.5f;
 				L[i] = mono;
 				R[i] = -mono;
 			}
@@ -5717,8 +6198,8 @@ void CABTRAudioProcessor::applyMidSideOutputMode (juce::AudioBuffer<float>& buf,
 }
 
 //==============================================================================
-// DELAY: Proper delay line with smoothing to prevent clicks
-// Handles any delay length correctly (even > buffer size)
+// DELAY: Proper offset line with smoothing to prevent clicks
+// Handles any offset length correctly (even > buffer size)
 // Used for phase alignment between loaders
 //==============================================================================
 void CABTRAudioProcessor::applyDelaySamples (juce::AudioBuffer<float>& buffer, float targetDelaySamples,
@@ -5729,23 +6210,20 @@ void CABTRAudioProcessor::applyDelaySamples (juce::AudioBuffer<float>& buffer, f
 	const int numChannels = buffer.getNumChannels();
 	auto* const* writeChannels = buffer.getArrayOfWritePointers();
 	
-	// Set target delay with smoothing (prevents clicks when changing delay)
+	// Set target offset with smoothing (prevents clicks when changing offset)
 	smoother.setTargetValue (juce::jlimit (0.0f, 191998.0f, targetDelaySamples));
 
-	// Keep the buffer continuously fed and fade the first 0..2 samples into dry.
-	// This preserves the intentional "rewind" glide while avoiding a hard switch
-	// at very small delays, where interpolation quality and stale-buffer jumps are
-	// most likely to click.
-	constexpr float kMinInterpDelaySamples = 2.0f;
+	// Keep the offset line continuously fed even at zero. The output itself must
+	// remain a true wet-only offset; blending dry here creates combing at small
+	// offset values even when the loader mix is 100% wet.
+	constexpr float kDelayDryEpsSamples = 1.0e-4f;
 
 	if (! smoother.isSmoothing())
 	{
 		const float currentDelay = smoother.getCurrentValue();
-		const float interpDelay = juce::jmax (currentDelay, kMinInterpDelaySamples);
-		const float wet = juce::jlimit (0.0f, 1.0f, currentDelay / kMinInterpDelaySamples);
-		delayLine.setDelay (interpDelay);
+		delayLine.setDelay (currentDelay);
 
-		if (wet <= 0.0f)
+		if (currentDelay <= kDelayDryEpsSamples)
 		{
 			for (int i = 0; i < numSamples; ++i)
 			{
@@ -5768,20 +6246,18 @@ void CABTRAudioProcessor::applyDelaySamples (juce::AudioBuffer<float>& buffer, f
 				const float input = channelData[i];
 				delayLine.pushSample (ch, input);
 				const float delayed = delayLine.popSample (ch);
-				channelData[i] = input + (delayed - input) * wet;
+				channelData[i] = delayed;
 			}
 		}
 
 		return;
 	}
 
-	// Apply smoothed delay sample-by-sample while the target is moving.
+	// Apply smoothed offset sample-by-sample while the target is moving.
 	for (int i = 0; i < numSamples; ++i)
 	{
 		const float currentDelay = smoother.getNextValue();
-		const float interpDelay = juce::jmax (currentDelay, kMinInterpDelaySamples);
-		const float wet = juce::jlimit (0.0f, 1.0f, currentDelay / kMinInterpDelaySamples);
-		delayLine.setDelay (interpDelay);
+		delayLine.setDelay (currentDelay);
 		
 		// Process each channel
 		for (int ch = 0; ch < numChannels; ++ch)
@@ -5792,14 +6268,15 @@ void CABTRAudioProcessor::applyDelaySamples (juce::AudioBuffer<float>& buffer, f
 			// Push input and pop delayed output
 			delayLine.pushSample (ch, input);
 			const float delayed = delayLine.popSample (ch);
-			channelData[i] = input + (delayed - input) * wet;
+			if (currentDelay > kDelayDryEpsSamples)
+				channelData[i] = delayed;
 		}
 	}
 }
 
-void CABTRAudioProcessor::applyDelay (juce::AudioBuffer<float>& buffer, float delayMs, int loaderIndex)
+void CABTRAudioProcessor::applyOffset (juce::AudioBuffer<float>& buffer, float offsetMs, int loaderIndex)
 {
-	const float targetDelaySamples = juce::jmax (0.0f, delayMs * 0.001f * static_cast<float> (currentSampleRate));
+	const float targetDelaySamples = juce::jmax (0.0f, offsetMs * 0.001f * static_cast<float> (currentSampleRate));
 	auto& delayLine = loaderIndex == 0 ? stateA.delayLine : (loaderIndex == 1 ? stateB.delayLine : stateC.delayLine);
 	auto& smoother  = loaderIndex == 0 ? stateA.smoothedDelay : (loaderIndex == 1 ? stateB.smoothedDelay : stateC.smoothedDelay);
 	applyDelaySamples (buffer, targetDelaySamples, delayLine, smoother);
@@ -5823,10 +6300,13 @@ void CABTRAudioProcessor::calculateAutoAlignment()
 	const bool enabledA = parameters.getRawParameterValue (kParamEnableA)->load() > 0.5f;
 	const bool enabledB = parameters.getRawParameterValue (kParamEnableB)->load() > 0.5f;
 	const bool enabledC = parameters.getRawParameterValue (kParamEnableC)->load() > 0.5f;
+	const bool cleanA = parameters.getRawParameterValue (kParamLoaderTypeA)->load() < 0.5f;
+	const bool cleanB = parameters.getRawParameterValue (kParamLoaderTypeB)->load() < 0.5f;
+	const bool cleanC = parameters.getRawParameterValue (kParamLoaderTypeC)->load() < 0.5f;
 
-	const bool hasA = enabledA && ! stateA.currentFilePath.isEmpty() && stateA.impulseResponse.getNumSamples() > 0;
-	const bool hasB = enabledB && ! stateB.currentFilePath.isEmpty() && stateB.impulseResponse.getNumSamples() > 0;
-	const bool hasC = enabledC && ! stateC.currentFilePath.isEmpty() && stateC.impulseResponse.getNumSamples() > 0;
+	const bool hasA = enabledA && ! cleanA && ! stateA.currentFilePath.isEmpty() && stateA.impulseResponse.getNumSamples() > 0;
+	const bool hasB = enabledB && ! cleanB && ! stateB.currentFilePath.isEmpty() && stateB.impulseResponse.getNumSamples() > 0;
+	const bool hasC = enabledC && ! cleanC && ! stateC.currentFilePath.isEmpty() && stateC.impulseResponse.getNumSamples() > 0;
 	const bool dryAlignRequested = isDryAlignModeEnabled();
 
 	auto applyStaticToneToProbe = [&] (juce::AudioBuffer<float>& probe, int loaderIndex)
@@ -5924,19 +6404,19 @@ void CABTRAudioProcessor::calculateAutoAlignment()
 	juce::AudioBuffer<float> alignIrC;
 	if (hasA)
 	{
-		alignIrA.makeCopyOf (stateA.impulseResponse, true);
+		alignIrA.makeCopyOf (stateA.alignmentImpulseResponse.getNumSamples() > 0 ? stateA.alignmentImpulseResponse : stateA.impulseResponse, true);
 		applyStaticToneToProbe (alignIrA, 0);
 		stateA.irDryAnchorSamples.store (computeIRDominantAnchorSamples (alignIrA));
 	}
 	if (hasB)
 	{
-		alignIrB.makeCopyOf (stateB.impulseResponse, true);
+		alignIrB.makeCopyOf (stateB.alignmentImpulseResponse.getNumSamples() > 0 ? stateB.alignmentImpulseResponse : stateB.impulseResponse, true);
 		applyStaticToneToProbe (alignIrB, 1);
 		stateB.irDryAnchorSamples.store (computeIRDominantAnchorSamples (alignIrB));
 	}
 	if (hasC)
 	{
-		alignIrC.makeCopyOf (stateC.impulseResponse, true);
+		alignIrC.makeCopyOf (stateC.alignmentImpulseResponse.getNumSamples() > 0 ? stateC.alignmentImpulseResponse : stateC.impulseResponse, true);
 		applyStaticToneToProbe (alignIrC, 2);
 		stateC.irDryAnchorSamples.store (computeIRDominantAnchorSamples (alignIrC));
 	}
@@ -5954,47 +6434,115 @@ void CABTRAudioProcessor::calculateAutoAlignment()
 	dryAlignRuntimeActive_.store (dryAlignRequested, std::memory_order_release);
 
 	const auto& irA = alignIrA;
-	const float* dataA = irA.getReadPointer (0);
 	const int lenA = irA.getNumSamples();
 
 	// Max lag for guitar cabs: 5ms (240 samples @ 48kHz)
 	const int maxLagSamples = static_cast<int> (currentSampleRate * 0.005);
 
-	// Helper: cross-correlate A vs X, return best lag and signed correlation
-	auto xcorr = [&] (const juce::AudioBuffer<float>& irX) -> std::pair<int, float>
+	struct AlignCorrelation
 	{
-		const float* dataX = irX.getReadPointer (0);
+		float lagSamples = 0.0f;
+		float correlation = 0.0f;
+		float confidence = 0.0f;
+		bool reliable = false;
+	};
+
+	constexpr float kAlignMinConfidence = 0.08f;
+
+	// Helper: normalized multi-channel cross-correlation. This avoids choosing a
+	// lag just because one overlap is louder/longer, and it lets stereo IRs vote
+	// instead of trusting channel 0 only.
+	auto normalizedCorrelationAtLag = [&] (const juce::AudioBuffer<float>& irX, int lag) noexcept
+	{
+		const int lenX = irX.getNumSamples();
+		const int channels = juce::jmin (irA.getNumChannels(), irX.getNumChannels());
+		if (channels <= 0 || lenA <= 0 || lenX <= 0)
+			return 0.0f;
+
+		const int start = juce::jmax (0, -lag);
+		const int end = juce::jmin (lenA, lenX - lag);
+		if (end <= start)
+			return 0.0f;
+
+		double sum = 0.0;
+		double sumA2 = 0.0;
+		double sumX2 = 0.0;
+		for (int ch = 0; ch < channels; ++ch)
+		{
+			const float* dataA = irA.getReadPointer (ch);
+			const float* dataX = irX.getReadPointer (ch);
+			for (int n = start; n < end; ++n)
+			{
+				const double a = dataA[n];
+				const double x = dataX[n + lag];
+				sum += a * x;
+				sumA2 += a * a;
+				sumX2 += x * x;
+			}
+		}
+
+		const double denom = std::sqrt (sumA2 * sumX2);
+		if (denom <= 1.0e-20)
+			return 0.0f;
+		return static_cast<float> (sum / denom);
+	};
+
+	auto xcorr = [&] (const juce::AudioBuffer<float>& irX) noexcept -> AlignCorrelation
+	{
 		const int lenX = irX.getNumSamples();
 		const int maxLag = juce::jmin (maxLagSamples, juce::jmin (lenA, lenX) - 1);
+		if (maxLag <= 0)
+			return {};
+
 		float bestCorr = 0.0f;
 		int bestLag = 0;
 		for (int lag = -maxLag; lag <= maxLag; ++lag)
 		{
-			float sum = 0.0f;
-			const int start = juce::jmax (0, -lag);
-			const int end = juce::jmin (lenA, lenX - lag);
-			for (int n = start; n < end; ++n)
-				sum += dataA[n] * dataX[n + lag];
-			if (std::abs (sum) > std::abs (bestCorr))
+			const float corr = normalizedCorrelationAtLag (irX, lag);
+			if (std::abs (corr) > std::abs (bestCorr))
 			{
-				bestCorr = sum;
+				bestCorr = corr;
 				bestLag = lag;
 			}
 		}
-		return { bestLag, bestCorr };
+
+		float refinedLag = static_cast<float> (bestLag);
+		if (bestLag > -maxLag && bestLag < maxLag)
+		{
+			const float left = std::abs (normalizedCorrelationAtLag (irX, bestLag - 1));
+			const float centre = std::abs (bestCorr);
+			const float right = std::abs (normalizedCorrelationAtLag (irX, bestLag + 1));
+			const float curvature = left - 2.0f * centre + right;
+			if (std::abs (curvature) > 1.0e-9f)
+			{
+				const float delta = juce::jlimit (-0.5f, 0.5f, 0.5f * (left - right) / curvature);
+				refinedLag += delta;
+			}
+		}
+
+		const float confidence = std::abs (bestCorr);
+		return { refinedLag, bestCorr, confidence, confidence >= kAlignMinConfidence };
 	};
 
-	auto setDelayMs = [&] (const char* delayId, int delaySamples)
+	auto setOffsetMs = [&] (const char* offsetId, float delaySamples)
 	{
-		const float delayMs = static_cast<float> (juce::jmax (0, delaySamples))
+		const float offsetMs = juce::jmax (0.0f, delaySamples)
 		                    / static_cast<float> (currentSampleRate) * 1000.0f;
-		if (auto* p = parameters.getParameter (delayId))
-			p->setValueNotifyingHost (p->convertTo0to1 (juce::jmin (delayMs, kDelayMax)));
+		if (auto* p = parameters.getParameter (offsetId))
+			p->setValueNotifyingHost (p->convertTo0to1 (juce::jmin (offsetMs, kOffsetMax)));
 	};
 
-	auto resolvePolarity = [&] (const char* invId, int bestLag, float bestCorr, bool currentInv, bool currentInvA)
+	auto resolvePolarity = [&] (const char* invId, const AlignCorrelation& result, bool currentInv, bool currentInvA)
 	{
-		float rawCorr = bestCorr;
+		if (! result.reliable)
+		{
+		#if CABTR_DSP_DEBUG_LOG
+			LOG_IR_EVENT ("ALIGN: skipped weak correlation, confidence=" + juce::String (result.confidence, 4));
+		#endif
+			return;
+		}
+
+		float rawCorr = result.correlation;
 		if (currentInvA) rawCorr = -rawCorr;
 		if (currentInv)  rawCorr = -rawCorr;
 		const bool needsInvert = rawCorr < 0.0f;
@@ -6003,58 +6551,63 @@ void CABTRAudioProcessor::calculateAutoAlignment()
 			p->setValueNotifyingHost (needsInvert ? 1.0f : 0.0f);
 
 	#if CABTR_DSP_DEBUG_LOG
-		const float lagMs = static_cast<float> (bestLag) / static_cast<float> (currentSampleRate) * 1000.0f;
-		LOG_IR_EVENT ("ALIGN: lag=" + juce::String (bestLag) +
-		              " (" + juce::String (lagMs, 3) + "ms), inv=" + juce::String (needsInvert ? "ON" : "OFF"));
-	#else
-		juce::ignoreUnused (bestLag);
+		const float lagMs = result.lagSamples / static_cast<float> (currentSampleRate) * 1000.0f;
+		LOG_IR_EVENT ("ALIGN: lag=" + juce::String (result.lagSamples, 3) +
+		              " (" + juce::String (lagMs, 3) + "ms), confidence=" + juce::String (result.confidence, 4) +
+		              ", inv=" + juce::String (needsInvert ? "ON" : "OFF"));
 	#endif
 	};
 
 	const bool currentInvA = parameters.getRawParameterValue (kParamInvA)->load() > 0.5f;
 
 	// Reset all delays first
-	if (auto* p = parameters.getParameter (kParamDelayA))
+	if (auto* p = parameters.getParameter (kParamOffsetA))
 		p->setValueNotifyingHost (p->convertTo0to1 (0.0f));
-	if (auto* p = parameters.getParameter (kParamDelayB))
+	if (auto* p = parameters.getParameter (kParamOffsetB))
 		p->setValueNotifyingHost (p->convertTo0to1 (0.0f));
-	if (auto* p = parameters.getParameter (kParamDelayC))
+	if (auto* p = parameters.getParameter (kParamOffsetC))
 		p->setValueNotifyingHost (p->convertTo0to1 (0.0f));
 	// Reset INV on A
 	if (auto* p = parameters.getParameter (kParamInvA))
 		p->setValueNotifyingHost (0.0f);
 
-	int lagB = 0;
-	int lagC = 0;
+	float lagB = 0.0f;
+	float lagC = 0.0f;
+	bool reliableB = false;
+	bool reliableC = false;
 
 	if (hasB)
 	{
-		auto [bestLagB, corrB] = xcorr (alignIrB);
-		lagB = bestLagB;
+		const auto resultB = xcorr (alignIrB);
+		lagB = resultB.lagSamples;
+		reliableB = resultB.reliable;
 		const bool currentInvB = parameters.getRawParameterValue (kParamInvB)->load() > 0.5f;
-		resolvePolarity (kParamInvB, lagB, corrB, currentInvB, currentInvA);
+		resolvePolarity (kParamInvB, resultB, currentInvB, currentInvA);
 	}
 
 	if (hasC)
 	{
-		auto [bestLagC, corrC] = xcorr (alignIrC);
-		lagC = bestLagC;
+		const auto resultC = xcorr (alignIrC);
+		lagC = resultC.lagSamples;
+		reliableC = resultC.reliable;
 		const bool currentInvC = parameters.getRawParameterValue (kParamInvC)->load() > 0.5f;
-		resolvePolarity (kParamInvC, lagC, corrC, currentInvC, currentInvA);
+		resolvePolarity (kParamInvC, resultC, currentInvC, currentInvA);
 	}
 
 	// With xcorr as implemented, lagX = arrivalX - arrivalA.
-	// Delay every active branch to the latest arrival so no branch needs negative delay.
-	const int latestArrival = juce::jmax (0, juce::jmax (hasB ? lagB : 0, hasC ? lagC : 0));
-	const int delayA = latestArrival;
-	const int delayB = hasB ? latestArrival - lagB : 0;
-	const int delayC = hasC ? latestArrival - lagC : 0;
-	setDelayMs (kParamDelayA, delayA);
-	if (hasB) setDelayMs (kParamDelayB, delayB);
-	if (hasC) setDelayMs (kParamDelayC, delayC);
-	LOG_IR_EVENT ("ALIGN delays: A=" + juce::String (delayA)
-	              + " B=" + juce::String (delayB)
-	              + " C=" + juce::String (delayC)
+	// Delay every reliable active branch to the latest arrival so no branch needs negative delay.
+	const float lagBForDelay = (hasB && reliableB) ? lagB : 0.0f;
+	const float lagCForDelay = (hasC && reliableC) ? lagC : 0.0f;
+	const float latestArrival = juce::jmax (0.0f, juce::jmax (lagBForDelay, lagCForDelay));
+	const float delayA = latestArrival;
+	const float delayB = (hasB && reliableB) ? latestArrival - lagB : 0.0f;
+	const float delayC = (hasC && reliableC) ? latestArrival - lagC : 0.0f;
+	setOffsetMs (kParamOffsetA, delayA);
+	if (hasB) setOffsetMs (kParamOffsetB, delayB);
+	if (hasC) setOffsetMs (kParamOffsetC, delayC);
+	LOG_IR_EVENT ("ALIGN delays: A=" + juce::String (delayA, 3)
+	              + " B=" + juce::String (delayB, 3)
+	              + " C=" + juce::String (delayC, 3)
 	              + " samples"
 	              + " | dryAnchor A=" + juce::String (stateA.irDryAnchorSamples.load(), 1)
 	              + " B=" + juce::String (stateB.irDryAnchorSamples.load(), 1)
@@ -6084,7 +6637,8 @@ void CABTRAudioProcessor::timerCallback()
 	
 	// Helper lambda: check if IR-affecting params changed for a loader
 	auto checkLoader = [&] (IRLoaderState& state, const char* sizeId, const char* invId,
-	                         const char* normId, const char* rvsId, const char* startId,
+	                         const char* normId, const char* envId, const char* envAtkId,
+	                         const char* envRlsId, const char* rvsId, const char* startId,
 	                         const char* endId, const char* resoId)
 	{
 		if (state.currentFilePath.isEmpty())
@@ -6093,6 +6647,9 @@ void CABTRAudioProcessor::timerCallback()
 		const float size = parameters.getRawParameterValue (sizeId)->load();
 		const bool inv = parameters.getRawParameterValue (invId)->load() > 0.5f;
 		const bool norm = parameters.getRawParameterValue (normId)->load() > 0.5f;
+		const bool env = parameters.getRawParameterValue (envId)->load() > 0.5f;
+		const float envAtk = parameters.getRawParameterValue (envAtkId)->load();
+		const float envRls = parameters.getRawParameterValue (envRlsId)->load();
 		const bool rvs = parameters.getRawParameterValue (rvsId)->load() > 0.5f;
 		const float start = parameters.getRawParameterValue (startId)->load();
 		const float end = parameters.getRawParameterValue (endId)->load();
@@ -6102,9 +6659,12 @@ void CABTRAudioProcessor::timerCallback()
 		const bool changed = std::abs (size - state.lastSize.load()) > epsilon ||
 		                     inv != state.lastInv.load() ||
 		                     norm != state.lastNorm.load() ||
+		                     env != state.lastEnv.load() ||
 		                     rvs != state.lastRvs.load() ||
 		                     std::abs (start - state.lastStart.load()) > epsilon ||
 		                     std::abs (end - state.lastEnd.load()) > epsilon ||
+		                     std::abs (envAtk - state.lastEnvAtk.load()) > epsilon ||
+		                     std::abs (envRls - state.lastEnvRls.load()) > epsilon ||
 		                     std::abs (reso - state.lastReso.load()) > epsilon;
 		
 		if (changed)
@@ -6113,9 +6673,12 @@ void CABTRAudioProcessor::timerCallback()
 			                            std::abs (size - state.pendingSize) > epsilon ||
 			                            inv != state.pendingInv ||
 			                            norm != state.pendingNorm ||
+			                            env != state.pendingEnv ||
 			                            rvs != state.pendingRvs ||
 			                            std::abs (start - state.pendingStart) > epsilon ||
 			                            std::abs (end - state.pendingEnd) > epsilon ||
+			                            std::abs (envAtk - state.pendingEnvAtk) > epsilon ||
+			                            std::abs (envRls - state.pendingEnvRls) > epsilon ||
 			                            std::abs (reso - state.pendingReso) > epsilon;
 
 			if (pendingChanged)
@@ -6123,9 +6686,12 @@ void CABTRAudioProcessor::timerCallback()
 				state.pendingSize = size;
 				state.pendingInv = inv;
 				state.pendingNorm = norm;
+				state.pendingEnv = env;
 				state.pendingRvs = rvs;
 				state.pendingStart = start;
 				state.pendingEnd = end;
+				state.pendingEnvAtk = envAtk;
+				state.pendingEnvRls = envRls;
 				state.pendingReso = reso;
 				state.needsUpdate.store (true);
 				state.lastChangeTime = now;
@@ -6147,16 +6713,22 @@ void CABTRAudioProcessor::timerCallback()
 			              juce::String (norm ? "ON" : "OFF") + ", inv=" +
 			              juce::String (inv ? "ON" : "OFF") + ", rvs=" +
 			              juce::String (rvs ? "ON" : "OFF") + ", reso=" +
-			              juce::String (reso * 100.0f, 0) + "%)");
+			              juce::String (reso * 100.0f, 0) + "%, env=" +
+			              juce::String (env ? "ON" : "OFF") + ", atk=" +
+			              juce::String (envAtk, 1) + "ms, rls=" +
+			              juce::String (envRls, 1) + "ms)");
 
 			loadImpulseResponse (state, state.currentFilePath);
 			state.lastReloadTime = now;
 		}
 	};
 	
-	checkLoader (stateA, kParamSizeA, kParamInvA, kParamNormA, kParamRvsA, kParamStartA, kParamEndA, kParamResoA);
-	checkLoader (stateB, kParamSizeB, kParamInvB, kParamNormB, kParamRvsB, kParamStartB, kParamEndB, kParamResoB);
-	checkLoader (stateC, kParamSizeC, kParamInvC, kParamNormC, kParamRvsC, kParamStartC, kParamEndC, kParamResoC);
+	checkLoader (stateA, kParamSizeA, kParamInvA, kParamNormA, kParamEnvA, kParamEnvAtkA, kParamEnvRlsA,
+	             kParamRvsA, kParamStartA, kParamEndA, kParamResoA);
+	checkLoader (stateB, kParamSizeB, kParamInvB, kParamNormB, kParamEnvB, kParamEnvAtkB, kParamEnvRlsB,
+	             kParamRvsB, kParamStartB, kParamEndB, kParamResoB);
+	checkLoader (stateC, kParamSizeC, kParamInvC, kParamNormC, kParamEnvC, kParamEnvAtkC, kParamEnvRlsC,
+	             kParamRvsC, kParamStartC, kParamEndC, kParamResoC);
 	
 	// ALIGN: momentary action - calculate cross-correlation + set delay/inv, then turn off
 	{
@@ -6293,33 +6865,9 @@ void CABTRAudioProcessor::setStateInformation (const void* data, int sizeInBytes
 			
 			LOG_IR_EVENT ("State loaded: IR_A=" + pathA + ", IR_B=" + pathB + ", IR_C=" + pathC);
 			
-			auto clearIr = [] (IRLoaderState& loaderState)
+			auto restoreIrPath = [this] (IRLoaderState& loaderState, const juce::String& path)
 			{
-				loaderState.convolution.reset();
-				loaderState.impulseResponse.setSize (0, 0);
-				loaderState.currentFilePath.clear();
-				loaderState.needsUpdate.store (false);
-				loaderState.irSlopeDbPerOct.store (0.0f);
-				loaderState.irLowResidualDb.store (0.0f);
-				loaderState.irHighResidualDb.store (0.0f);
-				loaderState.irBellFreqHz.store (1000.0f);
-				loaderState.irBellGainDb.store (0.0f);
-				loaderState.irBellQ.store (1.0f);
-				loaderState.irDryAnchorSamples.store (0.0f);
-				loaderState.pendingSize = loaderState.lastSize.load();
-				loaderState.pendingInv = loaderState.lastInv.load();
-				loaderState.pendingNorm = loaderState.lastNorm.load();
-				loaderState.pendingRvs = loaderState.lastRvs.load();
-				loaderState.pendingStart = loaderState.lastStart.load();
-				loaderState.pendingEnd = loaderState.lastEnd.load();
-				loaderState.pendingReso = loaderState.lastReso.load();
-				loaderState.lastChangeTime = 0;
-				loaderState.lastReloadTime = 0;
-			};
-
-			auto restoreIrPath = [this, &clearIr] (IRLoaderState& loaderState, const juce::String& path)
-			{
-				clearIr (loaderState);
+				clearImpulseResponse (loaderState);
 				if (path.isNotEmpty())
 					loadImpulseResponse (loaderState, path);
 			};

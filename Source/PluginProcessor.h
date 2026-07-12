@@ -17,6 +17,7 @@ public:
 	//  Parameter IDs - IR Loader A
 	// ============================================================================
 	static constexpr const char* kParamEnableA      = "enable_a";
+	static constexpr const char* kParamLoaderTypeA  = "loader_type_a";
 	static constexpr const char* kParamFilePathA    = "file_path_a";
 	static constexpr const char* kParamHpFreqA      = "hp_freq_a";
 	static constexpr const char* kParamLpFreqA      = "lp_freq_a";
@@ -30,7 +31,7 @@ public:
 	static constexpr const char* kParamStartA       = "start_a";
 	static constexpr const char* kParamEndA         = "end_a";
 	static constexpr const char* kParamSizeA        = "size_a";
-	static constexpr const char* kParamDelayA       = "delay_a";
+	static constexpr const char* kParamOffsetA       = "offset_a";
 	static constexpr const char* kParamPanA         = "pan_a";
 	static constexpr const char* kParamFredA        = "fred_a";
 	static constexpr const char* kParamPosA         = "pos_a";
@@ -38,6 +39,9 @@ public:
 	static constexpr const char* kParamResoA        = "reso_a";
 	static constexpr const char* kParamInvA         = "inv_a";
 	static constexpr const char* kParamNormA        = "norm_a";
+	static constexpr const char* kParamEnvA         = "env_a";
+	static constexpr const char* kParamEnvAtkA      = "env_atk_a";
+	static constexpr const char* kParamEnvRlsA      = "env_rls_a";
 	static constexpr const char* kParamRvsA         = "rvs_a";
 	static constexpr const char* kParamExpA         = "exp_a";
 	static constexpr const char* kParamExpOrderA    = "exp_order_a";   // 0=PRE, 1=POST
@@ -59,8 +63,8 @@ public:
 	static constexpr const char* kParamChaosSpdA       = "chaos_spd_a";
 	static constexpr const char* kParamChaosAmtFilterA = "chaos_amt_filter_a";
 	static constexpr const char* kParamChaosSpdFilterA = "chaos_spd_filter_a";
-	static constexpr const char* kParamModeInA      = "mode_in_a";  // 0=L+R, 1=MID, 2=SIDE
-	static constexpr const char* kParamModeOutA     = "mode_out_a"; // 0=L+R, 1=MID, 2=SIDE
+	static constexpr const char* kParamModeInA      = "mode_in_a";  // 0=L+R, 1=M/S, 2=MID, 3=SIDE
+	static constexpr const char* kParamModeOutA     = "mode_out_a"; // 0=L+R, 1=M/S, 2=MID, 3=SIDE
 	static constexpr const char* kParamSumBusA      = "sum_bus_a"; // 0=ST, 1=->M, 2=->S
 	static constexpr const char* kParamFilterPosA   = "filter_pos_a"; // 0=F-post T-post, 1=F-pre T-pre, 2=F-pre T-post, 3=F-post T-pre
 	static constexpr const char* kParamMixA         = "mix_a";     // Per-loader dry/wet
@@ -69,6 +73,7 @@ public:
 	//  Parameter IDs - IR Loader B
 	// ============================================================================
 	static constexpr const char* kParamEnableB      = "enable_b";
+	static constexpr const char* kParamLoaderTypeB  = "loader_type_b";
 	static constexpr const char* kParamFilePathB    = "file_path_b";
 	static constexpr const char* kParamHpFreqB      = "hp_freq_b";
 	static constexpr const char* kParamLpFreqB      = "lp_freq_b";
@@ -82,7 +87,7 @@ public:
 	static constexpr const char* kParamStartB       = "start_b";
 	static constexpr const char* kParamEndB         = "end_b";
 	static constexpr const char* kParamSizeB        = "size_b";
-	static constexpr const char* kParamDelayB       = "delay_b";
+	static constexpr const char* kParamOffsetB       = "offset_b";
 	static constexpr const char* kParamPanB         = "pan_b";
 	static constexpr const char* kParamFredB        = "fred_b";
 	static constexpr const char* kParamPosB         = "pos_b";
@@ -90,6 +95,9 @@ public:
 	static constexpr const char* kParamResoB        = "reso_b";
 	static constexpr const char* kParamInvB         = "inv_b";
 	static constexpr const char* kParamNormB        = "norm_b";
+	static constexpr const char* kParamEnvB         = "env_b";
+	static constexpr const char* kParamEnvAtkB      = "env_atk_b";
+	static constexpr const char* kParamEnvRlsB      = "env_rls_b";
 	static constexpr const char* kParamRvsB         = "rvs_b";
 	static constexpr const char* kParamExpB         = "exp_b";
 	static constexpr const char* kParamExpOrderB    = "exp_order_b";
@@ -111,8 +119,8 @@ public:
 	static constexpr const char* kParamChaosSpdB       = "chaos_spd_b";
 	static constexpr const char* kParamChaosAmtFilterB = "chaos_amt_filter_b";
 	static constexpr const char* kParamChaosSpdFilterB = "chaos_spd_filter_b";
-	static constexpr const char* kParamModeInB      = "mode_in_b";  // 0=L+R, 1=MID, 2=SIDE
-	static constexpr const char* kParamModeOutB     = "mode_out_b"; // 0=L+R, 1=MID, 2=SIDE
+	static constexpr const char* kParamModeInB      = "mode_in_b";  // 0=L+R, 1=M/S, 2=MID, 3=SIDE
+	static constexpr const char* kParamModeOutB     = "mode_out_b"; // 0=L+R, 1=M/S, 2=MID, 3=SIDE
 	static constexpr const char* kParamSumBusB      = "sum_bus_b"; // 0=ST, 1=->M, 2=->S
 	static constexpr const char* kParamFilterPosB   = "filter_pos_b";
 	static constexpr const char* kParamMixB         = "mix_b";     // Per-loader dry/wet
@@ -121,6 +129,7 @@ public:
 	//  Parameter IDs - IR Loader C
 	// ============================================================================
 	static constexpr const char* kParamEnableC      = "enable_c";
+	static constexpr const char* kParamLoaderTypeC  = "loader_type_c";
 	static constexpr const char* kParamFilePathC    = "file_path_c";
 	static constexpr const char* kParamHpFreqC      = "hp_freq_c";
 	static constexpr const char* kParamLpFreqC      = "lp_freq_c";
@@ -134,7 +143,7 @@ public:
 	static constexpr const char* kParamStartC       = "start_c";
 	static constexpr const char* kParamEndC         = "end_c";
 	static constexpr const char* kParamSizeC        = "size_c";
-	static constexpr const char* kParamDelayC       = "delay_c";
+	static constexpr const char* kParamOffsetC       = "offset_c";
 	static constexpr const char* kParamPanC         = "pan_c";
 	static constexpr const char* kParamFredC        = "fred_c";
 	static constexpr const char* kParamPosC         = "pos_c";
@@ -142,6 +151,9 @@ public:
 	static constexpr const char* kParamResoC        = "reso_c";
 	static constexpr const char* kParamInvC         = "inv_c";
 	static constexpr const char* kParamNormC        = "norm_c";
+	static constexpr const char* kParamEnvC         = "env_c";
+	static constexpr const char* kParamEnvAtkC      = "env_atk_c";
+	static constexpr const char* kParamEnvRlsC      = "env_rls_c";
 	static constexpr const char* kParamRvsC         = "rvs_c";
 	static constexpr const char* kParamExpC         = "exp_c";
 	static constexpr const char* kParamExpOrderC    = "exp_order_c";
@@ -168,6 +180,10 @@ public:
 	static constexpr const char* kParamSumBusC      = "sum_bus_c"; // 0=ST, 1=->M, 2=->S
 	static constexpr const char* kParamFilterPosC   = "filter_pos_c";
 	static constexpr const char* kParamMixC         = "mix_c";
+
+	static constexpr int kLoaderTypeClean = 0;
+	static constexpr int kLoaderTypeIr = 1;
+	static constexpr int kLoaderTypeDefault = kLoaderTypeIr;
 
 	// ============================================================================
 	//  Global Parameters
@@ -198,8 +214,11 @@ public:
 	static constexpr const char* kParamUiHeight     = "ui_height";
 	static constexpr const char* kParamUiPalette    = "ui_palette";
 	static constexpr const char* kParamUiFxTail     = "ui_fx_tail";
+	static constexpr const char* kParamUiIoFx       = "ui_io_fx";
 	static constexpr const char* kParamUiColor0     = "ui_color0";
 	static constexpr const char* kParamUiColor1     = "ui_color1";
+	static constexpr const char* kParamUiColor2     = "ui_color2";
+	static constexpr const char* kParamUiColor3     = "ui_color3";
 
 	// ============================================================================
 	//  UI State Keys (non-automatable, stored in APVTS tree)
@@ -285,15 +304,19 @@ public:
 
 	static constexpr float kEndMin                  = 0.0f;
 	static constexpr float kEndMax                  = 10000.0f;
-	static constexpr float kEndDefault              = 10000.0f;
+	static constexpr float kEndDefault              = 100.0f;
+
+	static constexpr float kEnvTimeMin              = 0.0f;
+	static constexpr float kEnvTimeMax              = 5000.0f;
+	static constexpr float kEnvTimeDefault          = 0.0f;
 
 	static constexpr float kSizeMin                 = 0.25f;      // 25%
 	static constexpr float kSizeMax                 = 4.0f;       // 400%
 	static constexpr float kSizeDefault             = 1.0f;       // 100%
 
-	static constexpr float kDelayMin                = 0.0f;
-	static constexpr float kDelayMax                = 1000.0f;    // ms
-	static constexpr float kDelayDefault            = 0.0f;
+	static constexpr float kOffsetMin                = 0.0f;
+	static constexpr float kOffsetMax                = 1000.0f;    // ms
+	static constexpr float kOffsetDefault            = 0.0f;
 
 	static constexpr float kPanMin                  = 0.0f;       // 0% = full left
 	static constexpr float kPanMax                  = 1.0f;       // 100% = full right
@@ -311,8 +334,8 @@ public:
 	static constexpr float kExpRatioMin              = 0.1f;   // visible 1:0.1 .. 1:10, centred at 1
 	static constexpr float kExpRatioMax              = 10.0f;
 	static constexpr float kExpRatioDefault          = 1.0f;
-	static constexpr float kExpThreshMin             = -60.0f; // dB
-	static constexpr float kExpThreshMax             = 0.0f;   // dB
+	static constexpr float kExpThreshMin             = kGainFloorDb; // dB, displayed as -INF
+	static constexpr float kExpThreshMax             = 24.0f;   // dB
 	static constexpr float kExpThreshDefault         = 0.0f;   // 0 dB = off
 	static constexpr float kExpKneeMin               = 0.0f;   // dB, 0 = hard knee
 	static constexpr float kExpKneeMax               = 12.0f;  // dB
@@ -371,7 +394,7 @@ public:
 	static constexpr float kOutputDefault           = kGainDefaultDb;
 
 	static constexpr int   kModeMin                 = 0;
-	static constexpr int   kModeMax                 = 2;          // L+R, MID, SIDE
+	static constexpr int   kModeMax                 = 3;          // L+R, M/S, MID, SIDE
 	static constexpr int   kModeDefault             = 0;          // L+R
 
 	static constexpr int   kSumBusMax               = 2;          // 0=ST, 1=->M, 2=->S
@@ -472,27 +495,41 @@ public:
 			p->setValueNotifyingHost (enabled ? 1.0f : 0.0f);
 	}
 
+	bool getUiIoFxEnabled() const
+	{
+		if (auto* p = parameters.getRawParameterValue (kParamUiIoFx))
+			return static_cast<bool> (*p);
+		return true;
+	}
+
+	void setUiIoFxEnabled (bool enabled)
+	{
+		if (auto* p = parameters.getParameter (kParamUiIoFx))
+			p->setValueNotifyingHost (enabled ? 1.0f : 0.0f);
+	}
+
 	juce::Colour getUiCustomPaletteColour (int index) const
 	{
-		if (index < 0 || index > 1)
+		static constexpr juce::uint32 fallback[] = { 0x00FF00u, 0x000000u, 0x0000FFu, 0xFF0000u };
+		const char* ids[] = { kParamUiColor0, kParamUiColor1, kParamUiColor2, kParamUiColor3 };
+		if (index < 0 || index >= 4)
 			return juce::Colours::green;
 
-		const char* paramId = (index == 0) ? kParamUiColor0 : kParamUiColor1;
-		if (auto* p = parameters.getRawParameterValue (paramId))
+		if (auto* p = parameters.getRawParameterValue (ids[index]))
 		{
 			const auto rgb = static_cast<juce::uint32> (*p);
 			return juce::Colour (0xFF000000 | rgb);
 		}
-		return juce::Colours::green;
+		return juce::Colour (0xFF000000 | fallback[index]);
 	}
 
 	void setUiCustomPaletteColour (int index, juce::Colour colour)
 	{
-		if (index < 0 || index > 1)
+		const char* ids[] = { kParamUiColor0, kParamUiColor1, kParamUiColor2, kParamUiColor3 };
+		if (index < 0 || index >= 4)
 			return;
 
-		const char* paramId = (index == 0) ? kParamUiColor0 : kParamUiColor1;
-		if (auto* p = parameters.getParameter (paramId))
+		if (auto* p = parameters.getParameter (ids[index]))
 		{
 			const auto rgb = colour.getARGB() & 0x00FFFFFF;
 			const float normalized = static_cast<float> (rgb) / static_cast<float> (0xFFFFFF);
@@ -500,12 +537,26 @@ public:
 		}
 	}
 
+	float getLoaderInputMeterPeak (int loaderIndex) const noexcept
+	{
+		return (loaderIndex >= 0 && loaderIndex < 3) ? loaderInputMeterPeak_[loaderIndex].load (std::memory_order_relaxed) : 0.0f;
+	}
+
+	float getLoaderOutputMeterPeak (int loaderIndex) const noexcept
+	{
+		return (loaderIndex >= 0 && loaderIndex < 3) ? loaderOutputMeterPeak_[loaderIndex].load (std::memory_order_relaxed) : 0.0f;
+	}
+
+	float getGlobalInputMeterPeak() const noexcept  { return globalInputMeterPeak_.load (std::memory_order_relaxed); }
+	float getGlobalOutputMeterPeak() const noexcept { return globalOutputMeterPeak_.load (std::memory_order_relaxed); }
+
 	// ============================================================================
 	//  DSP State - IR Convolution (public for editor access)
 	// ============================================================================
 	struct IRLoaderState
 	{
 		juce::AudioBuffer<float> impulseResponse;
+		juce::AudioBuffer<float> alignmentImpulseResponse;
 		StereoThreadedConvolver convolution;
 		std::atomic<bool> needsUpdate { false };
 		juce::String currentFilePath;
@@ -523,9 +574,9 @@ public:
 		juce::dsp::ProcessorDuplicator<juce::dsp::IIR::Filter<float>, 
 		                                juce::dsp::IIR::Coefficients<float>> posFilter;
 		
-		// Delay line for phase alignment (max 1 second)
+		// Offset line for phase alignment (max 1 second)
 		juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::Lagrange3rd> delayLine { 192000 };
-		juce::SmoothedValue<float> smoothedDelay { 0.0f }; // Delay smoothing for click-free glide
+		juce::SmoothedValue<float> smoothedDelay { 0.0f }; // Offset smoothing for click-free glide
 		juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::Lagrange3rd> dryDelayLine { 192000 };
 		juce::SmoothedValue<float> smoothedDryDelay { 0.0f };
 		
@@ -533,17 +584,23 @@ public:
 		std::atomic<float> lastSize { 1.0f };
 		std::atomic<bool> lastInv { false };
 		std::atomic<bool> lastNorm { false };
+		std::atomic<bool> lastEnv { false };
 		std::atomic<bool> lastRvs { false };
 		std::atomic<float> lastStart { 0.0f };
-		std::atomic<float> lastEnd { 10000.0f };
+		std::atomic<float> lastEnd { kEndDefault };
+		std::atomic<float> lastEnvAtk { 0.0f };
+		std::atomic<float> lastEnvRls { 0.0f };
 		std::atomic<float> lastReso { 1.0f };
 
 		float pendingSize { 1.0f };
 		bool pendingInv { false };
 		bool pendingNorm { false };
+		bool pendingEnv { false };
 		bool pendingRvs { false };
 		float pendingStart { 0.0f };
-		float pendingEnd { 10000.0f };
+		float pendingEnd { kEndDefault };
+		float pendingEnvAtk { 0.0f };
+		float pendingEnvRls { 0.0f };
 		float pendingReso { 1.0f };
 		
 		// Rate-limiting: minimum interval between reloads to avoid overload during slider drag
@@ -571,7 +628,7 @@ public:
 		float distanceWet = 0.0f;
 		juce::AudioBuffer<float> distanceDryBuffer;
 		
-		// FRED (Fredman miking) state: circular delay buffer for off-axis simulation
+		// FRED (Fredman miking) state: circular offset buffer for off-axis simulation
 		// 7 samples = ~0.15ms @ 48kHz ~= 5cm path difference (realistic Fredman setup)
 		// First comb null at ~6.8kHz - musically useful tonal shaping
 		static constexpr int kFredDelaySamples = 7;
@@ -592,7 +649,7 @@ public:
 		float chaosFilterSpdSmoothed = 0.0f;
 		bool chaosFilterParamSmoothReady = false;
 
-		// CHS D smooth S&H + Drift: delay (per-channel for stereo)
+		// CHS D smooth S&H + Drift: offset (per-channel for stereo)
 		float chaosDPrev[2]         = {};
 		float chaosDCurr[2]         = {};
 		float chaosDNext[2]         = {};
@@ -645,6 +702,11 @@ public:
 		VariationLaneState variationAngleFast;
 		VariationLaneState variationDistanceFast;
 		float variationSizeAllpassState[2] = {};
+		float variationSizeCoeffSmoothed = 0.0f;
+		float variationSizeWetSmoothed = 0.0f;
+		float variationSizeOffsetSmoothed = 0.0f;
+		float variationAngleOffsetSmoothed = 0.0f;
+		float variationDistanceOffsetSmoothed = 0.0f;
 
 		// Spectral profile of this IR, measured once when the IR is loaded.
 		std::atomic<float> irSlopeDbPerOct { 0.0f };
@@ -653,6 +715,9 @@ public:
 		std::atomic<float> irBellFreqHz { 1000.0f };
 		std::atomic<float> irBellGainDb { 0.0f };
 		std::atomic<float> irBellQ { 1.0f };
+		std::atomic<float> irBell2FreqHz { 2200.0f };
+		std::atomic<float> irBell2GainDb { 0.0f };
+		std::atomic<float> irBell2Q { 0.7f };
 		std::atomic<float> irDryAnchorSamples { 0.0f };
 
 		// Per-loader tilt EQ state (1st-order shelf, pivot 1kHz)
@@ -696,6 +761,7 @@ public:
 	//  Helper methods (public for editor to trigger IR loading)
 	// ============================================================================
 	void loadImpulseResponse (IRLoaderState& state, const juce::String& filePath);
+	void clearImpulseResponse (IRLoaderState& state);
 	bool exportCombinedIR (double targetSampleRate, int formatType,
 	                       double maxLengthSec, bool trimSilence,
 	                       bool normalizeOutput, bool minimumPhase,
@@ -718,6 +784,9 @@ private:
 	std::atomic<float>* pEnableA = nullptr;
 	std::atomic<float>* pEnableB = nullptr;
 	std::atomic<float>* pEnableC = nullptr;
+	std::atomic<float>* pLoaderTypeA = nullptr;
+	std::atomic<float>* pLoaderTypeB = nullptr;
+	std::atomic<float>* pLoaderTypeC = nullptr;
 	std::atomic<float>* pRoute = nullptr;
 	std::atomic<float>* pMix = nullptr;
 	std::atomic<float>* pInput = nullptr;
@@ -742,7 +811,7 @@ private:
 	std::atomic<float>* pExpScHpSlopeA = nullptr;
 	std::atomic<float>* pExpScLpSlopeA = nullptr;
 	std::atomic<float>* pExpScGainA = nullptr;
-	std::atomic<float>* pDelayA = nullptr;
+	std::atomic<float>* pOffsetA = nullptr;
 	std::atomic<float>* pPanA = nullptr;
 	std::atomic<float>* pFredA = nullptr;
 	std::atomic<float>* pPosA = nullptr;
@@ -770,7 +839,7 @@ private:
 	std::atomic<float>* pExpScHpSlopeB = nullptr;
 	std::atomic<float>* pExpScLpSlopeB = nullptr;
 	std::atomic<float>* pExpScGainB = nullptr;
-	std::atomic<float>* pDelayB = nullptr;
+	std::atomic<float>* pOffsetB = nullptr;
 	std::atomic<float>* pPanB = nullptr;
 	std::atomic<float>* pFredB = nullptr;
 	std::atomic<float>* pPosB = nullptr;
@@ -820,7 +889,7 @@ private:
 	std::atomic<float>* pExpScHpSlopeC = nullptr;
 	std::atomic<float>* pExpScLpSlopeC = nullptr;
 	std::atomic<float>* pExpScGainC = nullptr;
-	std::atomic<float>* pDelayC = nullptr;
+	std::atomic<float>* pOffsetC = nullptr;
 	std::atomic<float>* pPanC = nullptr;
 	std::atomic<float>* pFredC = nullptr;
 	std::atomic<float>* pPosC = nullptr;
@@ -860,15 +929,21 @@ private:
 	float matchLastBellFreqHz_ = 1000.0f;
 	float matchLastBellGainDb_ = 0.0f;
 	float matchLastBellQ_ = 1.0f;
+	float matchLastBell2FreqHz_ = 2200.0f;
+	float matchLastBell2GainDb_ = 0.0f;
+	float matchLastBell2Q_ = 0.7f;
 	float matchLowState1_[2] = { 0.0f, 0.0f }, matchLowState2_[2] = { 0.0f, 0.0f };
 	float matchHighState1_[2] = { 0.0f, 0.0f }, matchHighState2_[2] = { 0.0f, 0.0f };
 	float matchBellState1_[2] = { 0.0f, 0.0f }, matchBellState2_[2] = { 0.0f, 0.0f };
+	float matchBell2State1_[2] = { 0.0f, 0.0f }, matchBell2State2_[2] = { 0.0f, 0.0f };
 	float matchLowB0_ = 1.0f, matchLowB1_ = 0.0f, matchLowB2_ = 0.0f, matchLowA1_ = 0.0f, matchLowA2_ = 0.0f;
 	float matchLowTargetB0_ = 1.0f, matchLowTargetB1_ = 0.0f, matchLowTargetB2_ = 0.0f, matchLowTargetA1_ = 0.0f, matchLowTargetA2_ = 0.0f;
 	float matchHighB0_ = 1.0f, matchHighB1_ = 0.0f, matchHighB2_ = 0.0f, matchHighA1_ = 0.0f, matchHighA2_ = 0.0f;
 	float matchHighTargetB0_ = 1.0f, matchHighTargetB1_ = 0.0f, matchHighTargetB2_ = 0.0f, matchHighTargetA1_ = 0.0f, matchHighTargetA2_ = 0.0f;
 	float matchBellB0_ = 1.0f, matchBellB1_ = 0.0f, matchBellB2_ = 0.0f, matchBellA1_ = 0.0f, matchBellA2_ = 0.0f;
 	float matchBellTargetB0_ = 1.0f, matchBellTargetB1_ = 0.0f, matchBellTargetB2_ = 0.0f, matchBellTargetA1_ = 0.0f, matchBellTargetA2_ = 0.0f;
+	float matchBell2B0_ = 1.0f, matchBell2B1_ = 0.0f, matchBell2B2_ = 0.0f, matchBell2A1_ = 0.0f, matchBell2A2_ = 0.0f;
+	float matchBell2TargetB0_ = 1.0f, matchBell2TargetB1_ = 0.0f, matchBell2TargetB2_ = 0.0f, matchBell2TargetA1_ = 0.0f, matchBell2TargetA2_ = 0.0f;
 
 	// Wet NORM AGC state (peak follower + gain smoothing) - kept for TRIM
 	float normPeakFollower_  = 0.0f;
@@ -1017,6 +1092,11 @@ private:
 	float dcBlockX_[2] = { 0.0f, 0.0f };
 	float dcBlockY_[2] = { 0.0f, 0.0f };
 
+	std::atomic<float> loaderInputMeterPeak_[3] {};
+	std::atomic<float> loaderOutputMeterPeak_[3] {};
+	std::atomic<float> globalInputMeterPeak_ { 0.0f };
+	std::atomic<float> globalOutputMeterPeak_ { 0.0f };
+
 
 	// ============================================================================
 	//  Private Helper methods
@@ -1051,7 +1131,7 @@ private:
 	void applyDelaySamples (juce::AudioBuffer<float>& buffer, float targetDelaySamples,
 	                        juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::Lagrange3rd>& delayLine,
 	                        juce::SmoothedValue<float>& smoother);
-	void applyDelay (juce::AudioBuffer<float>& buffer, float delayMs, int loaderIndex);
+	void applyOffset (juce::AudioBuffer<float>& buffer, float offsetMs, int loaderIndex);
 	void applyDryAlignDelay (juce::AudioBuffer<float>& buffer, float targetDelaySamples, int loaderIndex);
 	void applyGlobalDryAlignDelay (juce::AudioBuffer<float>& buffer, float targetDelaySamples);
 	void calculateAutoAlignment();
