@@ -63,9 +63,10 @@ private:
             if (_shutdown)
                 return;
 
-            // Do the heavy tail convolution on this background thread
+            // Keep the mutex available while the heavy tail work runs.
+            lock.unlock();
             doBackgroundProcessing();
-
+            lock.lock();
             _workReady = false;
             lock.unlock();
             _cv.notify_one();
@@ -100,7 +101,7 @@ public:
         _blockSize = blockSize;
         _sampleRate = sampleRate;
         // Generous pre-allocation for hosts with variable buffer sizes (e.g. FL Studio)
-        const int allocSize = std::max (blockSize, 8192);
+        const int allocSize = std::max (blockSize, 65536);
         _scratch.setSize(2, allocSize);
         _crossScratch.setSize(2, allocSize);
         _prepared = true;
@@ -187,120 +188,121 @@ public:
         }
 #endif
 
-        // Swap under lock — old convolvers kept for crossfade
-        std::unique_ptr<MonoThreadedConvolver> discardL, discardR;
+        // Publish prepared engines. The audio thread adopts them at a block boundary.
+        std::unique_ptr<MonoThreadedConvolver> discardPendingL, discardPendingR;
+        std::unique_ptr<MonoThreadedConvolver> discardRetiredL, discardRetiredR;
         {
             std::lock_guard<std::mutex> lock(_swapMutex);
-            // If a previous crossfade is still in progress, discard those old convolvers
-            discardL = std::move(_oldConvolverL);
-            discardR = std::move(_oldConvolverR);
-            // Move current → old for crossfade
-            _oldConvolverL = std::move(_convolverL);
-            _oldConvolverR = std::move(_convolverR);
-            _convolverL = std::move(newL);
-            _convolverR = std::move(newR);
-            _irLoaded.store(true);
-            // ~50ms crossfade
-            _crossfadeTotal = static_cast<int>(_sampleRate * 0.05);
-            _crossfadeRemaining = _crossfadeTotal;
+            discardPendingL = std::move(_pendingConvolverL);
+            discardPendingR = std::move(_pendingConvolverR);
+            discardRetiredL = std::move(_retiredConvolverL);
+            discardRetiredR = std::move(_retiredConvolverR);
+            _pendingConvolverL = std::move(newL);
+            _pendingConvolverR = std::move(newR);
+            _pendingReady = true;
         }
-        // discardL / discardR destroyed here — outside lock
+        // Worker-thread joins for replaced engines happen here on the caller thread.
     }
 
-    // Process a stereo buffer in-place. Audio-thread safe.
-    // Lock is held for the entire duration so the convolvers cannot be
-    // destroyed from under us (eliminates use-after-free).
+    // Process a stereo buffer in-place. Active engines are audio-thread owned;
+    // the mutex is only tried briefly to adopt a prepared pending pair.
     void process (juce::AudioBuffer<float>& buffer)
     {
+        {
+            std::unique_lock<std::mutex> lock(_swapMutex, std::try_to_lock);
+            if (lock.owns_lock() && _pendingReady && _crossfadeRemaining <= 0)
+            {
+                jassert(_retiredConvolverL == nullptr && _retiredConvolverR == nullptr);
+                _retiredConvolverL = std::move(_oldConvolverL);
+                _retiredConvolverR = std::move(_oldConvolverR);
+                _oldConvolverL = std::move(_convolverL);
+                _oldConvolverR = std::move(_convolverR);
+                _convolverL = std::move(_pendingConvolverL);
+                _convolverR = std::move(_pendingConvolverR);
+                _pendingReady = false;
+                _irLoaded.store(_convolverL != nullptr && _convolverR != nullptr);
+                _crossfadeTotal = std::max(1, static_cast<int>(_sampleRate * 0.05));
+                _crossfadeRemaining = (_oldConvolverL && _oldConvolverR) ? _crossfadeTotal : 0;
+            }
+        }
+
         if (!_irLoaded.load())
             return;
-
-        std::lock_guard<std::mutex> lock(_swapMutex);
 
         if (!_convolverL || !_convolverR)
             return;
 
         const int numSamples = buffer.getNumSamples();
         const int numChannels = buffer.getNumChannels();
-
-        // Guard: some hosts (e.g. FL Studio) may send blocks larger
-        // than the blockSize passed to prepare(). Resize scratch buffers.
-        if (numSamples > _scratch.getNumSamples())
+        const int chunkCapacity = _scratch.getNumSamples();
+        for (int blockStart = 0; blockStart < numSamples; blockStart += chunkCapacity)
         {
-            _scratch.setSize (2, numSamples);
-            _crossScratch.setSize (2, numSamples);
-        }
+            const int chunkSamples = std::min(chunkCapacity, numSamples - blockStart);
+            for (int ch = 0; ch < numChannels; ++ch)
+                _scratch.copyFrom(ch, 0, buffer, ch, blockStart, chunkSamples);
 
-        // Copy raw input to scratch buffer BEFORE convolution.
-        for (int ch = 0; ch < numChannels; ++ch)
-            _scratch.copyFrom(ch, 0, buffer, ch, 0, numSamples);
-
-        // Process through new (current) convolvers
-        _convolverL->process(_scratch.getReadPointer(0),
-                             buffer.getWritePointer(0),
-                             static_cast<size_t>(numSamples));
-
-        if (numChannels >= 2)
-        {
-            _convolverR->process(_scratch.getReadPointer(1),
-                                 buffer.getWritePointer(1),
-                                 static_cast<size_t>(numSamples));
-        }
-
-        // Crossfade from old → new convolver output
-        if (_crossfadeRemaining > 0 && _oldConvolverL && _oldConvolverR)
-        {
-            // Process same input through OLD convolvers
-            _oldConvolverL->process(_scratch.getReadPointer(0),
-                                    _crossScratch.getWritePointer(0),
-                                    static_cast<size_t>(numSamples));
+            _convolverL->process(_scratch.getReadPointer(0),
+                                 buffer.getWritePointer(0, blockStart),
+                                 static_cast<size_t>(chunkSamples));
             if (numChannels >= 2)
             {
-                _oldConvolverR->process(_scratch.getReadPointer(1),
-                                        _crossScratch.getWritePointer(1),
-                                        static_cast<size_t>(numSamples));
+                _convolverR->process(_scratch.getReadPointer(1),
+                                     buffer.getWritePointer(1, blockStart),
+                                     static_cast<size_t>(chunkSamples));
             }
 
-            // Blend: old * (1-t) + new * t, with S-curve
-            // Counter decremented once per sample (not per channel)
-            for (int i = 0; i < numSamples && _crossfadeRemaining > 0; ++i)
+            if (_crossfadeRemaining > 0 && _oldConvolverL && _oldConvolverR)
             {
-                const float t = 1.0f - static_cast<float>(_crossfadeRemaining)
-                                        / static_cast<float>(_crossfadeTotal);
-                const float wet = t * t * (3.0f - 2.0f * t); // S-curve
-                --_crossfadeRemaining;
-
-                for (int ch = 0; ch < numChannels; ++ch)
+                _oldConvolverL->process(_scratch.getReadPointer(0),
+                                        _crossScratch.getWritePointer(0),
+                                        static_cast<size_t>(chunkSamples));
+                if (numChannels >= 2)
                 {
-                    auto* newOut = buffer.getWritePointer(ch);
-                    const auto* oldOut = _crossScratch.getReadPointer(ch);
-                    newOut[i] = oldOut[i] + (newOut[i] - oldOut[i]) * wet;
+                    _oldConvolverR->process(_scratch.getReadPointer(1),
+                                            _crossScratch.getWritePointer(1),
+                                            static_cast<size_t>(chunkSamples));
                 }
-            }
 
-            // Crossfade done — release old convolvers
-            if (_crossfadeRemaining <= 0)
-            {
-                _oldConvolverL.reset();
-                _oldConvolverR.reset();
+                for (int i = 0; i < chunkSamples && _crossfadeRemaining > 0; ++i)
+                {
+                    const float t = 1.0f - static_cast<float>(_crossfadeRemaining)
+                                            / static_cast<float>(_crossfadeTotal);
+                    const float wet = t * t * (3.0f - 2.0f * t);
+                    --_crossfadeRemaining;
+                    for (int ch = 0; ch < numChannels; ++ch)
+                    {
+                        auto* newOut = buffer.getWritePointer(ch, blockStart);
+                        const auto* oldOut = _crossScratch.getReadPointer(ch);
+                        newOut[i] = oldOut[i] + (newOut[i] - oldOut[i]) * wet;
+                    }
+                }
             }
         }
     }
 
     void reset()
     {
-        std::lock_guard<std::mutex> lock(_swapMutex);
-        _convolverL.reset();
-        _convolverR.reset();
-        _oldConvolverL.reset();
-        _oldConvolverR.reset();
-        _irLoaded.store(false);
-        _crossfadeRemaining = 0;
+        std::unique_ptr<MonoThreadedConvolver> discardL, discardR, discardOldL, discardOldR;
+        std::unique_ptr<MonoThreadedConvolver> discardPendingL, discardPendingR, discardRetiredL, discardRetiredR;
+        {
+            std::lock_guard<std::mutex> lock(_swapMutex);
+            discardL = std::move(_convolverL);
+            discardR = std::move(_convolverR);
+            discardOldL = std::move(_oldConvolverL);
+            discardOldR = std::move(_oldConvolverR);
+            discardPendingL = std::move(_pendingConvolverL);
+            discardPendingR = std::move(_pendingConvolverR);
+            discardRetiredL = std::move(_retiredConvolverL);
+            discardRetiredR = std::move(_retiredConvolverR);
+            _pendingReady = false;
+            _irLoaded.store(false);
+            _crossfadeRemaining = 0;
+        }
     }
 
 private:
     int _blockSize = 64;
-    double _sampleRate = 48000.0;
+    double _sampleRate = 0.0;
     bool _prepared = false;
     std::atomic<bool> _irLoaded { false };
     std::mutex _swapMutex;
@@ -308,6 +310,11 @@ private:
     std::unique_ptr<MonoThreadedConvolver> _convolverR;
     std::unique_ptr<MonoThreadedConvolver> _oldConvolverL;
     std::unique_ptr<MonoThreadedConvolver> _oldConvolverR;
+    std::unique_ptr<MonoThreadedConvolver> _pendingConvolverL;
+    std::unique_ptr<MonoThreadedConvolver> _pendingConvolverR;
+    std::unique_ptr<MonoThreadedConvolver> _retiredConvolverL;
+    std::unique_ptr<MonoThreadedConvolver> _retiredConvolverR;
+    bool _pendingReady = false;
     juce::AudioBuffer<float> _scratch;       // raw-input copy to avoid in-place feedback
     juce::AudioBuffer<float> _crossScratch;  // old convolver output for crossfade
     int _crossfadeTotal = 0;

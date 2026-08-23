@@ -1,5 +1,5 @@
 #include "PluginProcessor.h"
-#include "PluginEditor.h"
+#include "UIV2/CabV2EditorFactory.h"
 #include "DspDebugLog.h"
 
 #if JUCE_DSP_USE_SHARED_FFTW
@@ -431,16 +431,18 @@ CABTRAudioProcessor::CABTRAudioProcessor()
 #ifndef JucePlugin_PreferredChannelConfigurations
      : AudioProcessor (BusesProperties()
                      #if ! JucePlugin_IsMidiEffect
-                      #if ! JucePlugin_IsSynth
-                       .withInput  ("Input",  juce::AudioChannelSet::stereo(), true)
-                      #endif
+	                      #if ! JucePlugin_IsSynth
+	                       .withInput  ("Input",  juce::AudioChannelSet::stereo(), true)
+	                       .withInput  ("Sidechain", juce::AudioChannelSet::stereo(), false)
+	                      #endif
                        .withOutput ("Output", juce::AudioChannelSet::stereo(), true)
                      #endif
                        ),
 #else
      :
 #endif
-      parameters (*this, nullptr, juce::Identifier ("CABTRState"), createParameterLayout())
+      parameters (*this, nullptr, juce::Identifier ("CABTRState"), createParameterLayout()),
+      modulation (parameters, TR::CabModulation::destinations())
 {
 	// Convolution engines (StereoThreadedConvolver) - prepared in prepareToPlay()
 	variationInstanceSeed_ = createVariationInstanceSeed();
@@ -985,9 +987,12 @@ juce::AudioProcessorValueTreeState::ParameterLayout CABTRAudioProcessor::createP
 	layout.add (std::make_unique<juce::AudioParameterFloat> (
 		kParamOutput, "Output", makeGainFaderRange(), kOutputDefault));
 	layout.add (std::make_unique<juce::AudioParameterChoice> (
-		kParamRoute, "Route", juce::StringArray { "A>B>C", "A|B|C", "A>B|C", "A|B>C", "(A|B)>C", "A>(B|C)" }, kRouteDefault));
+		kParamRoute, "Route",
+		juce::StringArray { "A>B>C", "A|B|C", "A>B|C", "A|B>C", "(A|B)>C", "A>(B|C)" }, kRouteDefault,
+		juce::AudioParameterChoiceAttributes().withAutomatable (false)));
 	layout.add (std::make_unique<juce::AudioParameterBool> (
-		kParamAlign, "Align", false));
+		kParamAlign, "Align", false,
+		juce::AudioParameterBoolAttributes().withAutomatable (false)));
 	layout.add (std::make_unique<juce::AudioParameterFloat> (
 		kParamMix, "Mix", kGlobalMixMin, kGlobalMixMax, kGlobalMixDefault));
 
@@ -1012,7 +1017,12 @@ juce::AudioProcessorValueTreeState::ParameterLayout CABTRAudioProcessor::createP
 		kParamLimThreshold, "Lim Threshold",
 		juce::NormalisableRange<float> (kLimThresholdMin, kLimThresholdMax, 0.1f), kLimThresholdDefault));
 	layout.add (std::make_unique<juce::AudioParameterChoice> (
-		kParamLimMode, "Lim Mode", juce::StringArray { "NONE", "WET", "GLOBAL" }, kLimModeDefault));
+		kParamLimMode, "Lim Mode", juce::StringArray { "NONE", "WET", "GLOBAL" }, kLimModeDefault,
+		juce::AudioParameterChoiceAttributes().withAutomatable (false)));
+	layout.add (std::make_unique<juce::AudioParameterChoice> (
+		kParamLimQuality, "Lim Quality",
+		juce::StringArray { "FAST", "CLEAN (GLOBAL)", "TRUE PEAK (GLOBAL)" }, kLimQualityDefault,
+		juce::AudioParameterChoiceAttributes().withAutomatable (false)));
 
 	// Invert Polarity / Invert Stereo
 	layout.add (std::make_unique<juce::AudioParameterChoice> (
@@ -1021,45 +1031,10 @@ juce::AudioProcessorValueTreeState::ParameterLayout CABTRAudioProcessor::createP
 	layout.add (std::make_unique<juce::AudioParameterChoice> (
 		kParamInvStr, "Invert Stereo",
 		juce::StringArray { "NONE", "WET", "GLOBAL" }, kInvStrDefault));
-
-	// ============================================================================
-	//  UI State Parameters (hidden from automation)
-	// ============================================================================
-	layout.add (std::make_unique<juce::AudioParameterInt> (
-		juce::ParameterID { kParamUiWidth, 1 }, "UI Width", 360, 1080, 360,
-		juce::AudioParameterIntAttributes().withAutomatable (false)));
-
-	layout.add (std::make_unique<juce::AudioParameterInt> (
-		juce::ParameterID { kParamUiHeight, 1 }, "UI Height", 300, 1500, 752,
-		juce::AudioParameterIntAttributes().withAutomatable (false)));
-
-	layout.add (std::make_unique<juce::AudioParameterInt> (
-		juce::ParameterID { kParamUiPalette, 1 }, "UI Palette", 0, 1, 0,
-		juce::AudioParameterIntAttributes().withAutomatable (false)));
-
-	layout.add (std::make_unique<juce::AudioParameterBool> (
-		juce::ParameterID { kParamUiFxTail, 1 }, "UI FX Tail", false,
-		juce::AudioParameterBoolAttributes().withAutomatable (false)));
-
-	layout.add (std::make_unique<juce::AudioParameterBool> (
-		juce::ParameterID { kParamUiIoFx, 1 }, "UI I/O FX", true,
-		juce::AudioParameterBoolAttributes().withAutomatable (false)));
-
-	layout.add (std::make_unique<juce::AudioParameterInt> (
-		juce::ParameterID { kParamUiColor0, 1 }, "UI Color 0", 0, 0xFFFFFF, 0x00FF00,
-		juce::AudioParameterIntAttributes().withAutomatable (false)));
-
-	layout.add (std::make_unique<juce::AudioParameterInt> (
-		juce::ParameterID { kParamUiColor1, 1 }, "UI Color 1", 0, 0xFFFFFF, 0x000000,
-		juce::AudioParameterIntAttributes().withAutomatable (false)));
-
-	layout.add (std::make_unique<juce::AudioParameterInt> (
-		juce::ParameterID { kParamUiColor2, 1 }, "UI Color 2", 0, 0xFFFFFF, 0x0000FF,
-		juce::AudioParameterIntAttributes().withAutomatable (false)));
-
-	layout.add (std::make_unique<juce::AudioParameterInt> (
-		juce::ParameterID { kParamUiColor3, 1 }, "UI Color 3", 0, 0xFFFFFF, 0xFF0000,
-		juce::AudioParameterIntAttributes().withAutomatable (false)));
+	std::vector<std::unique_ptr<juce::RangedAudioParameter>> macroParameters;
+	TR::Modulation::Integration::appendMacroParameters (macroParameters);
+	for (auto& parameter : macroParameters)
+		layout.add (std::move (parameter));
 
 	return layout;
 }
@@ -1069,6 +1044,7 @@ void CABTRAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
 	currentSampleRate = sampleRate;
 	currentBlockSize = samplesPerBlock;
+	modulation.prepare (sampleRate, juce::jmax (1, samplesPerBlock));
 	
 	LOG_IR_EVENT ("prepareToPlay: sr=" + juce::String (sampleRate) + 
 	              " blockSize=" + juce::String (samplesPerBlock) +
@@ -1106,6 +1082,15 @@ void CABTRAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 	stateC.posFilter.prepare (spec);
 	
 	// Prepare offset lines
+	const int loaderDelayCapacity = juce::jmax (8, (int) std::ceil (sampleRate * (kOffsetMax * 0.001f)) + 4);
+	const int globalDelayCapacity = loaderDelayCapacity * 3;
+	stateA.delayLine.setMaximumDelayInSamples (loaderDelayCapacity);
+	stateB.delayLine.setMaximumDelayInSamples (loaderDelayCapacity);
+	stateC.delayLine.setMaximumDelayInSamples (loaderDelayCapacity);
+	stateA.dryDelayLine.setMaximumDelayInSamples (loaderDelayCapacity);
+	stateB.dryDelayLine.setMaximumDelayInSamples (loaderDelayCapacity);
+	stateC.dryDelayLine.setMaximumDelayInSamples (loaderDelayCapacity);
+	globalDryDelayLine.setMaximumDelayInSamples (globalDelayCapacity);
 	stateA.delayLine.prepare (spec);
 	stateB.delayLine.prepare (spec);
 	stateC.delayLine.prepare (spec);
@@ -1282,6 +1267,7 @@ void CABTRAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 	pTrim      = parameters.getRawParameterValue (kParamTrim);
 	pLimThreshold = parameters.getRawParameterValue (kParamLimThreshold);
 	pLimMode     = parameters.getRawParameterValue (kParamLimMode);
+	pLimQuality  = parameters.getRawParameterValue (kParamLimQuality);
 	pInvPol      = parameters.getRawParameterValue (kParamInvPol);
 	pInvStr      = parameters.getRawParameterValue (kParamInvStr);
 	pMixMode     = parameters.getRawParameterValue (kParamMixMode);
@@ -1337,12 +1323,9 @@ void CABTRAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 	normSmoothedGain_  = 1.0f;
 	normWarmupSamples_ = 0;
 
-	// Limiter state reset
-	limEnv1_[0] = limEnv1_[1] = kLimFloor;
-	limEnv2_[0] = limEnv2_[1] = kLimFloor;
-	limAtt1_ = std::exp (-1.0f / ((float) sampleRate * 0.002f));
-	limRel1_ = std::exp (-1.0f / ((float) sampleRate * 0.010f));
-	limRel2_ = std::exp (-1.0f / ((float) sampleRate * 0.100f));
+	limiterBank_.prepare (sampleRate);
+	limiterBank_.setGlobalQuality (loadRelaxedInt (pLimMode), loadRelaxedInt (pLimQuality));
+	setLatencySamples (limiterBank_.getAdditionalLatencySamples());
 
 	// Pre-compute coefficients that depend only on sample rate (avoids per-block std::exp)
 	{
@@ -1451,6 +1434,7 @@ void CABTRAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 
 void CABTRAudioProcessor::releaseResources()
 {
+	modulation.reset();
 	// Reset offset lines
 	stateA.delayLine.reset();
 	stateB.delayLine.reset();
@@ -1479,10 +1463,17 @@ bool CABTRAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) co
         return false;
 
     // This checks if the input layout matches the output layout
-   #if ! JucePlugin_IsSynth
+	#if ! JucePlugin_IsSynth
     if (layouts.getMainOutputChannelSet() != layouts.getMainInputChannelSet())
         return false;
-   #endif
+	if (layouts.inputBuses.size() > 1)
+	{
+		const auto sidechain = layouts.getChannelSet (true, 1);
+		if (! sidechain.isDisabled() && sidechain != juce::AudioChannelSet::mono()
+		    && sidechain != juce::AudioChannelSet::stereo())
+			return false;
+	}
+	#endif
 
     return true;
   #endif
@@ -1562,18 +1553,24 @@ void CABTRAudioProcessor::applyMidSideInputMode (juce::AudioBuffer<float>& buf, 
 void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
 {
 	juce::ScopedNoDenormals noDenormals;
-	juce::ignoreUnused (midiMessages);
+	auto mainBuffer = getBusBuffer (buffer, true, 0);
+	juce::AudioBuffer<float> modulationSidechain;
+	const juce::AudioBuffer<float>* modulationSidechainInput = nullptr;
+	if (getBusCount (true) > 1 && getChannelCountOfBus (true, 1) > 0)
+	{
+		modulationSidechain = getBusBuffer (buffer, true, 1);
+		modulationSidechainInput = &modulationSidechain;
+	}
 
-	auto totalNumInputChannels  = getTotalNumInputChannels();
-	auto totalNumOutputChannels = getTotalNumOutputChannels();
-
-	// Clear unused output channels
-	for (auto i = totalNumInputChannels; i < totalNumOutputChannels; ++i)
-		buffer.clear (i, 0, buffer.getNumSamples());
-
-	const int numSamples = buffer.getNumSamples();
+	const int numSamples = mainBuffer.getNumSamples();
 	if (numSamples == 0)
 		return;
+
+	modulationMidiEvents.capture (midiMessages, numSamples);
+	const auto modulationTransport =
+		TR::Modulation::Integration::captureTransportContext (*this);
+	modulation.process (mainBuffer, modulationSidechainInput, &modulationTransport,
+	                    &modulationMidiEvents, true);
 
 	// Keep work buffers logically matched to the current block without reallocating
 	// in normal use. The rare fallback preserves behaviour for oversized host blocks.
@@ -1584,7 +1581,7 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 		work.setSize (channels, numSamples, false, false, true);
 	};
 	{
-		const int nc = buffer.getNumChannels();
+		const int nc = mainBuffer.getNumChannels();
 		ensureWorkBuffer (tempBufferA, nc);
 		ensureWorkBuffer (tempBufferB, nc);
 		ensureWorkBuffer (tempBufferC, nc);
@@ -1618,7 +1615,8 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 	const bool irActiveC = enableC && ! cleanC && stateC.impulseResponse.getNumSamples() > 0;
 
 	const int route = loadRelaxedInt (pRoute);
-	const float globalMix = loadRelaxed (pMix);
+	const float globalMix = modulation.effectiveNativeAtSample (
+		TR::CabModulation::globalMix, 0, loadRelaxed (pMix));
 	const int   mixMode   = loadRelaxedInt (pMixMode);
 	const float dryLevel  = (mixMode == 1) ? loadRelaxed (pDryLevel) : 0.0f;
 	const float wetLevel  = (mixMode == 1) ? loadRelaxed (pWetLevel) : 0.0f;
@@ -1632,6 +1630,9 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 
 	// Limiter
 	const int limMode = loadRelaxedInt (pLimMode);
+	const int limQuality = loadRelaxedInt (pLimQuality);
+	if (limiterBank_.setGlobalQuality (limMode, limQuality))
+		setLatencySamples (limiterBank_.getAdditionalLatencySamples());
 	const float limThreshLinStart = lastLimiterThresholdLin_;
 	const float limThreshLin = (limMode != 0) ? fastDecibelsToGain (loadRelaxed (pLimThreshold, kLimThresholdDefault)) : 1.0f;
 	lastLimiterThresholdLin_ = limThreshLin;
@@ -1649,9 +1650,12 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 	const int sumBusA  = loadRelaxedInt (pSumBusA);
 	const int sumBusB  = loadRelaxedInt (pSumBusB);
 	const int sumBusC  = loadRelaxedInt (pSumBusC);
-	const float mixA = loadRelaxed (pMixA);
-	const float mixB = loadRelaxed (pMixB);
-	const float mixC = loadRelaxed (pMixC);
+	const float mixA = modulation.effectiveNativeAtSample (
+		TR::CabModulation::loaderAMix, 0, loadRelaxed (pMixA));
+	const float mixB = modulation.effectiveNativeAtSample (
+		TR::CabModulation::loaderBMix, 0, loadRelaxed (pMixB));
+	const float mixC = modulation.effectiveNativeAtSample (
+		TR::CabModulation::loaderCMix, 0, loadRelaxed (pMixC));
 	const float offsetA = loadRelaxed (pOffsetA);
 	const float offsetB = loadRelaxed (pOffsetB);
 	const float offsetC = loadRelaxed (pOffsetC);
@@ -1664,10 +1668,10 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 
 	// Apply input gain
 	const float inputGain = gainFaderDecibelsToGain (loadRelaxed (pInput));
-	for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
-		buffer.applyGainRamp (ch, 0, numSamples, lastInputGain_, inputGain);
+	for (int ch = 0; ch < mainBuffer.getNumChannels(); ++ch)
+		mainBuffer.applyGainRamp (ch, 0, numSamples, lastInputGain_, inputGain);
 	lastInputGain_ = inputGain;
-	updateMeterPeak (globalInputMeterPeak_, measureBufferPeak (buffer, numSamples));
+	updateMeterPeak (globalInputMeterPeak_, measureBufferPeak (mainBuffer, numSamples));
 
 	// DIAGNOSTIC LOG (throttled ~1s)
 #if CABTR_DSP_DEBUG_LOG
@@ -1682,10 +1686,10 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 
 			// Peak levels of input (post input gain)
 			float peakL = 0.0f, peakR = 0.0f;
-			if (buffer.getNumChannels() >= 1)
-				peakL = buffer.getMagnitude (0, 0, numSamples);
-			if (buffer.getNumChannels() >= 2)
-				peakR = buffer.getMagnitude (1, 0, numSamples);
+			if (mainBuffer.getNumChannels() >= 1)
+				peakL = mainBuffer.getMagnitude (0, 0, numSamples);
+			if (mainBuffer.getNumChannels() >= 2)
+				peakR = mainBuffer.getMagnitude (1, 0, numSamples);
 
 			const float inputDb = loadRelaxed (pInput);
 			const float outputDb = loadRelaxed (pOutput);
@@ -1699,7 +1703,7 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 			juce::String diag;
 			diag << "BLOCK numSamples=" << numSamples
 			     << " sRate=" << (int) currentSampleRate
-			     << " ch=" << buffer.getNumChannels()
+			     << " ch=" << mainBuffer.getNumChannels()
 			     << " | inPeak L=" << juce::String (peakL, 4)
 			     << " R=" << juce::String (peakR, 4)
 			     << " | route=" << route
@@ -1787,8 +1791,8 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 
 	if (needsGlobalDry)
 	{
-		for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
-			globalDryBuffer.copyFrom (ch, 0, buffer, ch, 0, numSamples);
+		for (int ch = 0; ch < mainBuffer.getNumChannels(); ++ch)
+			globalDryBuffer.copyFrom (ch, 0, mainBuffer, ch, 0, numSamples);
 		applyGlobalDryAlignDelay (globalDryBuffer, globalDryAlignSamples);
 	}
 
@@ -1853,16 +1857,16 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 		const int numActive = countEnabled (activeA, activeB, activeC);
 		if (numActive >= 2)
 		{
-			// Copy input into each temp buffer for active loaders
+			// Copy input into each temp mainBuffer for active loaders
 			if (activeA)
-				for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
-					tempBufferA.copyFrom (ch, 0, buffer, ch, 0, numSamples);
+				for (int ch = 0; ch < mainBuffer.getNumChannels(); ++ch)
+					tempBufferA.copyFrom (ch, 0, mainBuffer, ch, 0, numSamples);
 			if (activeB)
-				for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
-					tempBufferB.copyFrom (ch, 0, buffer, ch, 0, numSamples);
+				for (int ch = 0; ch < mainBuffer.getNumChannels(); ++ch)
+					tempBufferB.copyFrom (ch, 0, mainBuffer, ch, 0, numSamples);
 			if (activeC)
-				for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
-					tempBufferC.copyFrom (ch, 0, buffer, ch, 0, numSamples);
+				for (int ch = 0; ch < mainBuffer.getNumChannels(); ++ch)
+					tempBufferC.copyFrom (ch, 0, mainBuffer, ch, 0, numSamples);
 
 			if (activeA) processOne (stateA, tempBufferA, 0, modeInA, modeOutA, mixA);
 			if (activeB) processOne (stateB, tempBufferB, 1, modeInB, modeOutB, mixB);
@@ -1873,11 +1877,11 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 			                   || (activeB && sumBusB != 0)
 			                   || (activeC && sumBusC != 0);
 
-			if (anyMSBus && buffer.getNumChannels() >= 2)
+			if (anyMSBus && mainBuffer.getNumChannels() >= 2)
 			{
 				// M/S bus routing: each loader contributes to ST, ->M, or ->S bus
-				auto* outL = buffer.getWritePointer (0);
-				auto* outR = buffer.getWritePointer (1);
+				auto* outL = mainBuffer.getWritePointer (0);
+				auto* outR = mainBuffer.getWritePointer (1);
 
 				const float* srcL[3] = { nullptr, nullptr, nullptr };
 				const float* srcR[3] = { nullptr, nullptr, nullptr };
@@ -1907,25 +1911,25 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 			else
 			{
 				// Fast path: all ST - simple L+R addition (no M/S overhead)
-				buffer.clear();
+				mainBuffer.clear();
 				if (activeA)
-					for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
-						juce::FloatVectorOperations::add (buffer.getWritePointer (ch), tempBufferA.getReadPointer (ch), numSamples);
+					for (int ch = 0; ch < mainBuffer.getNumChannels(); ++ch)
+						juce::FloatVectorOperations::add (mainBuffer.getWritePointer (ch), tempBufferA.getReadPointer (ch), numSamples);
 				if (activeB)
-					for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
-						juce::FloatVectorOperations::add (buffer.getWritePointer (ch), tempBufferB.getReadPointer (ch), numSamples);
+					for (int ch = 0; ch < mainBuffer.getNumChannels(); ++ch)
+						juce::FloatVectorOperations::add (mainBuffer.getWritePointer (ch), tempBufferB.getReadPointer (ch), numSamples);
 				if (activeC)
-					for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
-						juce::FloatVectorOperations::add (buffer.getWritePointer (ch), tempBufferC.getReadPointer (ch), numSamples);
+					for (int ch = 0; ch < mainBuffer.getNumChannels(); ++ch)
+						juce::FloatVectorOperations::add (mainBuffer.getWritePointer (ch), tempBufferC.getReadPointer (ch), numSamples);
 			}
 
 		}
 		else if (activeA)
-			processOne (stateA, buffer, 0, modeInA, modeOutA, mixA);
+			processOne (stateA, mainBuffer, 0, modeInA, modeOutA, mixA);
 		else if (activeB)
-			processOne (stateB, buffer, 1, modeInB, modeOutB, mixB);
+			processOne (stateB, mainBuffer, 1, modeInB, modeOutB, mixB);
 		else if (activeC)
-			processOne (stateC, buffer, 2, modeInC, modeOutC, mixC);
+			processOne (stateC, mainBuffer, 2, modeInC, modeOutC, mixC);
 	}
 	else if (route == 2) // A->B|C - series A->B, C parallel
 	{
@@ -1933,21 +1937,21 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 		if (seriesActive && activeC)
 		{
 			// Copy input for parallel path C
-			for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
-				tempBufferC.copyFrom (ch, 0, buffer, ch, 0, numSamples);
-			// Series path: A->B stays in buffer
-			if (activeA) processOne (stateA, buffer, 0, modeInA, modeOutA, mixA);
-			if (activeB) processOne (stateB, buffer, 1, modeInB, modeOutB, mixB);
+			for (int ch = 0; ch < mainBuffer.getNumChannels(); ++ch)
+				tempBufferC.copyFrom (ch, 0, mainBuffer, ch, 0, numSamples);
+			// Series path: A->B stays in mainBuffer
+			if (activeA) processOne (stateA, mainBuffer, 0, modeInA, modeOutA, mixA);
+			if (activeB) processOne (stateB, mainBuffer, 1, modeInB, modeOutB, mixB);
 			// Parallel path C
 			processOne (stateC, tempBufferC, 2, modeInC, modeOutC, mixC);
 			// Sum both paths - M/S bus-aware
 			// Series path bus = last active stage in the A->B chain, parallel path bus = sumBusC
 			const int seriesBus = activeB ? sumBusB : sumBusA;
 			const int parallelBus = sumBusC;
-			if ((seriesBus != 0 || parallelBus != 0) && buffer.getNumChannels() >= 2)
+			if ((seriesBus != 0 || parallelBus != 0) && mainBuffer.getNumChannels() >= 2)
 			{
-				auto* bL = buffer.getWritePointer (0);
-				auto* bR = buffer.getWritePointer (1);
+				auto* bL = mainBuffer.getWritePointer (0);
+				auto* bR = mainBuffer.getWritePointer (1);
 				const auto* cL = tempBufferC.getReadPointer (0);
 				const auto* cR = tempBufferC.getReadPointer (1);
 				for (int i = 0; i < numSamples; ++i)
@@ -1961,16 +1965,16 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 			}
 			else
 			{
-				for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
-					juce::FloatVectorOperations::add (buffer.getWritePointer (ch), tempBufferC.getReadPointer (ch), numSamples);
+				for (int ch = 0; ch < mainBuffer.getNumChannels(); ++ch)
+					juce::FloatVectorOperations::add (mainBuffer.getWritePointer (ch), tempBufferC.getReadPointer (ch), numSamples);
 			}
 		}
 		else
 		{
 			// Only one path active - series or C alone
-			if (activeA) processOne (stateA, buffer, 0, modeInA, modeOutA, mixA);
-			if (activeB) processOne (stateB, buffer, 1, modeInB, modeOutB, mixB);
-			if (activeC) processOne (stateC, buffer, 2, modeInC, modeOutC, mixC);
+			if (activeA) processOne (stateA, mainBuffer, 0, modeInA, modeOutA, mixA);
+			if (activeB) processOne (stateB, mainBuffer, 1, modeInB, modeOutB, mixB);
+			if (activeC) processOne (stateC, mainBuffer, 2, modeInC, modeOutC, mixC);
 		}
 	}
 	else if (route == 3) // A|B->C - A parallel, series B->C
@@ -1979,21 +1983,21 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 		if (activeA && seriesActive)
 		{
 			// Copy input for parallel path A
-			for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
-				tempBufferA.copyFrom (ch, 0, buffer, ch, 0, numSamples);
+			for (int ch = 0; ch < mainBuffer.getNumChannels(); ++ch)
+				tempBufferA.copyFrom (ch, 0, mainBuffer, ch, 0, numSamples);
 			// Parallel path A
 			processOne (stateA, tempBufferA, 0, modeInA, modeOutA, mixA);
-			// Series path: B->C stays in buffer
-			if (activeB) processOne (stateB, buffer, 1, modeInB, modeOutB, mixB);
-			if (activeC) processOne (stateC, buffer, 2, modeInC, modeOutC, mixC);
+			// Series path: B->C stays in mainBuffer
+			if (activeB) processOne (stateB, mainBuffer, 1, modeInB, modeOutB, mixB);
+			if (activeC) processOne (stateC, mainBuffer, 2, modeInC, modeOutC, mixC);
 			// Sum both paths - M/S bus-aware
 			// Parallel path bus = sumBusA, series path bus = last active stage in the B->C chain
 			const int parallelBus = sumBusA;
 			const int seriesBus = activeC ? sumBusC : sumBusB;
-			if ((parallelBus != 0 || seriesBus != 0) && buffer.getNumChannels() >= 2)
+			if ((parallelBus != 0 || seriesBus != 0) && mainBuffer.getNumChannels() >= 2)
 			{
-				auto* bL = buffer.getWritePointer (0);
-				auto* bR = buffer.getWritePointer (1);
+				auto* bL = mainBuffer.getWritePointer (0);
+				auto* bR = mainBuffer.getWritePointer (1);
 				const auto* aL = tempBufferA.getReadPointer (0);
 				const auto* aR = tempBufferA.getReadPointer (1);
 				for (int i = 0; i < numSamples; ++i)
@@ -2007,16 +2011,16 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 			}
 			else
 			{
-				for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
-					juce::FloatVectorOperations::add (buffer.getWritePointer (ch), tempBufferA.getReadPointer (ch), numSamples);
+				for (int ch = 0; ch < mainBuffer.getNumChannels(); ++ch)
+					juce::FloatVectorOperations::add (mainBuffer.getWritePointer (ch), tempBufferA.getReadPointer (ch), numSamples);
 			}
 		}
 		else
 		{
 			// Only one path active
-			if (activeA) processOne (stateA, buffer, 0, modeInA, modeOutA, mixA);
-			if (activeB) processOne (stateB, buffer, 1, modeInB, modeOutB, mixB);
-			if (activeC) processOne (stateC, buffer, 2, modeInC, modeOutC, mixC);
+			if (activeA) processOne (stateA, mainBuffer, 0, modeInA, modeOutA, mixA);
+			if (activeB) processOne (stateB, mainBuffer, 1, modeInB, modeOutB, mixB);
+			if (activeC) processOne (stateC, mainBuffer, 2, modeInC, modeOutC, mixC);
 		}
 	}
 	else if (route == 4) // (A|B)->C - A and B parallel, then C in series
@@ -2025,20 +2029,20 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 
 		if (numParallel >= 2)
 		{
-			for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
+			for (int ch = 0; ch < mainBuffer.getNumChannels(); ++ch)
 			{
-				tempBufferA.copyFrom (ch, 0, buffer, ch, 0, numSamples);
-				tempBufferB.copyFrom (ch, 0, buffer, ch, 0, numSamples);
+				tempBufferA.copyFrom (ch, 0, mainBuffer, ch, 0, numSamples);
+				tempBufferB.copyFrom (ch, 0, mainBuffer, ch, 0, numSamples);
 			}
 
 			processOne (stateA, tempBufferA, 0, modeInA, modeOutA, mixA);
 			processOne (stateB, tempBufferB, 1, modeInB, modeOutB, mixB);
 
 			const bool anyMSBus = (sumBusA != 0) || (sumBusB != 0);
-			if (anyMSBus && buffer.getNumChannels() >= 2)
+			if (anyMSBus && mainBuffer.getNumChannels() >= 2)
 			{
-				auto* outL = buffer.getWritePointer (0);
-				auto* outR = buffer.getWritePointer (1);
+				auto* outL = mainBuffer.getWritePointer (0);
+				auto* outR = mainBuffer.getWritePointer (1);
 				const auto* aL = tempBufferA.getReadPointer (0);
 				const auto* aR = tempBufferA.getReadPointer (1);
 				const auto* bL = tempBufferB.getReadPointer (0);
@@ -2055,50 +2059,50 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 			}
 			else
 			{
-				buffer.clear();
-				for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
+				mainBuffer.clear();
+				for (int ch = 0; ch < mainBuffer.getNumChannels(); ++ch)
 				{
-					juce::FloatVectorOperations::add (buffer.getWritePointer (ch), tempBufferA.getReadPointer (ch), numSamples);
-					juce::FloatVectorOperations::add (buffer.getWritePointer (ch), tempBufferB.getReadPointer (ch), numSamples);
+					juce::FloatVectorOperations::add (mainBuffer.getWritePointer (ch), tempBufferA.getReadPointer (ch), numSamples);
+					juce::FloatVectorOperations::add (mainBuffer.getWritePointer (ch), tempBufferB.getReadPointer (ch), numSamples);
 				}
 			}
 
 		}
 		else if (activeA)
 		{
-			processOne (stateA, buffer, 0, modeInA, modeOutA, mixA);
+			processOne (stateA, mainBuffer, 0, modeInA, modeOutA, mixA);
 		}
 		else if (activeB)
 		{
-			processOne (stateB, buffer, 1, modeInB, modeOutB, mixB);
+			processOne (stateB, mainBuffer, 1, modeInB, modeOutB, mixB);
 		}
 
 		if (activeC)
-			processOne (stateC, buffer, 2, modeInC, modeOutC, mixC);
+			processOne (stateC, mainBuffer, 2, modeInC, modeOutC, mixC);
 	}
 	else if (route == 5) // A->(B|C) - A in series, then B and C in parallel
 	{
 		if (activeA)
-			processOne (stateA, buffer, 0, modeInA, modeOutA, mixA);
+			processOne (stateA, mainBuffer, 0, modeInA, modeOutA, mixA);
 
 		const int numParallel = (activeB ? 1 : 0) + (activeC ? 1 : 0);
 
 		if (numParallel >= 2)
 		{
-			for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
+			for (int ch = 0; ch < mainBuffer.getNumChannels(); ++ch)
 			{
-				tempBufferB.copyFrom (ch, 0, buffer, ch, 0, numSamples);
-				tempBufferC.copyFrom (ch, 0, buffer, ch, 0, numSamples);
+				tempBufferB.copyFrom (ch, 0, mainBuffer, ch, 0, numSamples);
+				tempBufferC.copyFrom (ch, 0, mainBuffer, ch, 0, numSamples);
 			}
 
 			processOne (stateB, tempBufferB, 1, modeInB, modeOutB, mixB);
 			processOne (stateC, tempBufferC, 2, modeInC, modeOutC, mixC);
 
 			const bool anyMSBus = (sumBusB != 0) || (sumBusC != 0);
-			if (anyMSBus && buffer.getNumChannels() >= 2)
+			if (anyMSBus && mainBuffer.getNumChannels() >= 2)
 			{
-				auto* outL = buffer.getWritePointer (0);
-				auto* outR = buffer.getWritePointer (1);
+				auto* outL = mainBuffer.getWritePointer (0);
+				auto* outR = mainBuffer.getWritePointer (1);
 				const auto* bL = tempBufferB.getReadPointer (0);
 				const auto* bR = tempBufferB.getReadPointer (1);
 				const auto* cL = tempBufferC.getReadPointer (0);
@@ -2115,29 +2119,29 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 			}
 			else
 			{
-				buffer.clear();
-				for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
+				mainBuffer.clear();
+				for (int ch = 0; ch < mainBuffer.getNumChannels(); ++ch)
 				{
-					juce::FloatVectorOperations::add (buffer.getWritePointer (ch), tempBufferB.getReadPointer (ch), numSamples);
-					juce::FloatVectorOperations::add (buffer.getWritePointer (ch), tempBufferC.getReadPointer (ch), numSamples);
+					juce::FloatVectorOperations::add (mainBuffer.getWritePointer (ch), tempBufferB.getReadPointer (ch), numSamples);
+					juce::FloatVectorOperations::add (mainBuffer.getWritePointer (ch), tempBufferC.getReadPointer (ch), numSamples);
 				}
 			}
 
 		}
 		else if (activeB)
 		{
-			processOne (stateB, buffer, 1, modeInB, modeOutB, mixB);
+			processOne (stateB, mainBuffer, 1, modeInB, modeOutB, mixB);
 		}
 		else if (activeC)
 		{
-			processOne (stateC, buffer, 2, modeInC, modeOutC, mixC);
+			processOne (stateC, mainBuffer, 2, modeInC, modeOutC, mixC);
 		}
 	}
 	else // route == 0: A->B->C (full series)
 	{
-		if (activeA) processOne (stateA, buffer, 0, modeInA, modeOutA, mixA);
-		if (activeB) processOne (stateB, buffer, 1, modeInB, modeOutB, mixB);
-		if (activeC) processOne (stateC, buffer, 2, modeInC, modeOutC, mixC);
+		if (activeA) processOne (stateA, mainBuffer, 0, modeInA, modeOutA, mixA);
+		if (activeB) processOne (stateB, mainBuffer, 1, modeInB, modeOutB, mixB);
+		if (activeC) processOne (stateC, mainBuffer, 2, modeInC, modeOutC, mixC);
 	}
 
 	// MATCH: Adaptive spectral EQ based on IR analysis.
@@ -2229,9 +2233,9 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 			// Smooth coefficients towards target (~30ms ramp) to avoid zipper noise
 			const float smoothCoeff = cachedTiltSmoothCoeff_;
 
-			for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
+			for (int ch = 0; ch < mainBuffer.getNumChannels(); ++ch)
 			{
-				auto* data = buffer.getWritePointer (ch);
+				auto* data = mainBuffer.getWritePointer (ch);
 				float s = tiltState_[ch];
 				float b0 = tiltB0_, b1 = tiltB1_, a1 = tiltA1_;
 				const float tb0 = tiltTargetB0_, tb1 = tiltTargetB1_, ta1 = tiltTargetA1_;
@@ -2395,8 +2399,8 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 
 			// Measure block peak across all channels
 			float blockPeak = 0.0f;
-			for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
-				blockPeak = std::max (blockPeak, buffer.getMagnitude (ch, 0, numSamples));
+			for (int ch = 0; ch < mainBuffer.getNumChannels(); ++ch)
+				blockPeak = std::max (blockPeak, mainBuffer.getMagnitude (ch, 0, numSamples));
 
 			// Peak-hold: only goes up, never down (static normalization)
 			if (blockPeak > normPeakFollower_)
@@ -2424,8 +2428,8 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 				const float coeff = 1.0f - std::pow (1.0f - baseCoeff, static_cast<float> (numSamples));
 				normSmoothedGain_ += (effectiveGain - normSmoothedGain_) * coeff;
 
-				for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
-					juce::FloatVectorOperations::multiply (buffer.getWritePointer (ch), normSmoothedGain_, numSamples);
+				for (int ch = 0; ch < mainBuffer.getNumChannels(); ++ch)
+					juce::FloatVectorOperations::multiply (mainBuffer.getWritePointer (ch), normSmoothedGain_, numSamples);
 			}
 		}
 		else
@@ -2439,14 +2443,14 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 
 	// Invert Polarity / Stereo (WET path: before wet DC/limiter and mix)
 	{
-		const int nc = buffer.getNumChannels();
+		const int nc = mainBuffer.getNumChannels();
 		if (invPol == 1)
 			for (int ch = 0; ch < nc; ++ch)
-				juce::FloatVectorOperations::multiply (buffer.getWritePointer (ch), -1.0f, numSamples);
+				juce::FloatVectorOperations::multiply (mainBuffer.getWritePointer (ch), -1.0f, numSamples);
 		if (invStr == 1 && nc >= 2)
 		{
-			float* sL = buffer.getWritePointer (0);
-			float* sR = buffer.getWritePointer (1);
+			float* sL = mainBuffer.getWritePointer (0);
+			float* sR = mainBuffer.getWritePointer (1);
 			for (int n = 0; n < numSamples; ++n)
 				std::swap (sL[n], sR[n]);
 		}
@@ -2458,9 +2462,9 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 	if (wetPathAudible && wetHasActiveLoader)
 	{
 		const float R = cachedDcBlockR_;
-		for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
+		for (int ch = 0; ch < mainBuffer.getNumChannels(); ++ch)
 		{
-			auto* data = buffer.getWritePointer (ch);
+			auto* data = mainBuffer.getWritePointer (ch);
 			float xPrev = dcBlockX_[ch];
 			float yPrev = dcBlockY_[ch];
 			for (int i = 0; i < numSamples; ++i)
@@ -2484,24 +2488,27 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 	// User limiter (WET: after wet-only post processing, before global dry/wet mix)
 	if (limMode == 1)
 	{
-		if (buffer.getNumChannels() >= 2)
-			applyLimiter (buffer.getWritePointer (0), buffer.getWritePointer (1), numSamples,
-			              limThreshLinStart, limThreshLin);
-		else if (buffer.getNumChannels() == 1)
-			applyLimiterMono (buffer.getWritePointer (0), numSamples,
-			                  limThreshLinStart, limThreshLin);
+		if (mainBuffer.getNumChannels() >= 2)
+			limiterBank_.processGlobalStereoBuffer (mainBuffer.getWritePointer (0), mainBuffer.getWritePointer (1),
+			    numSamples, limThreshLinStart, limThreshLin,
+			    TR::DSP::LimiterBank::ThresholdRamp::exclusiveEndDivision);
+		else if (mainBuffer.getNumChannels() == 1)
+			limiterBank_.processGlobalMonoBuffer (mainBuffer.getWritePointer (0), numSamples,
+			    limThreshLinStart, limThreshLin,
+			    TR::DSP::LimiterBank::ThresholdRamp::exclusiveEndDivision,
+			    TR::DSP::LimiterBank::FastMonoMode::dualLane);
 	}
 
 	// Global MIX: blend unprocessed dry with fully processed wet
 	// dry = input after gain, wet = after all loader processing (mode + convolution + effects)
 	if (needsGlobalDry || needsGlobalWetGain)
 	{
-		for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
+		for (int ch = 0; ch < mainBuffer.getNumChannels(); ++ch)
 		{
 			if (needsGlobalWetGain)
-				buffer.applyGainRamp (ch, 0, numSamples, lastGlobalWetMix_, globalWetEnd);
+				mainBuffer.applyGainRamp (ch, 0, numSamples, lastGlobalWetMix_, globalWetEnd);
 			if (needsGlobalDry)
-				buffer.addFromWithRamp (ch, 0, globalDryBuffer.getReadPointer (ch), numSamples,
+				mainBuffer.addFromWithRamp (ch, 0, globalDryBuffer.getReadPointer (ch), numSamples,
 				                        lastGlobalDryMix_, globalDryEnd);
 		}
 	}
@@ -2532,19 +2539,22 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 
 	// Apply output gain
 	const float outputGain = gainFaderDecibelsToGain (loadRelaxed (pOutput));
-	for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
-		buffer.applyGainRamp (ch, 0, numSamples, lastOutputGain_, outputGain);
+	for (int ch = 0; ch < mainBuffer.getNumChannels(); ++ch)
+		mainBuffer.applyGainRamp (ch, 0, numSamples, lastOutputGain_, outputGain);
 	lastOutputGain_ = outputGain;
-	updateMeterPeak (globalOutputMeterPeak_, measureBufferPeak (buffer, numSamples));
+	updateMeterPeak (globalOutputMeterPeak_, measureBufferPeak (mainBuffer, numSamples));
 
-	// Post-prepare fade-in: suppress convolver/filter warmup transients
-	if (fadeInSamplesRemaining_ > 0)
+	// Keep the dry-only contract transparent. The startup fade is only needed
+	// when a loaded convolver/filter path can contribute to the audible output.
+	if (! wetPathAudible || ! wetHasActiveLoader)
+		fadeInSamplesRemaining_ = 0;
+	else if (fadeInSamplesRemaining_ > 0)
 	{
 		const int fadeThisBlock = juce::jmin (fadeInSamplesRemaining_, numSamples);
 		const float invTotal = 1.0f / static_cast<float> (fadeInTotalSamples_);
-		for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
+		for (int ch = 0; ch < mainBuffer.getNumChannels(); ++ch)
 		{
-			auto* data = buffer.getWritePointer (ch);
+			auto* data = mainBuffer.getWritePointer (ch);
 			for (int i = 0; i < fadeThisBlock; ++i)
 			{
 				const int pos = fadeInTotalSamples_ - fadeInSamplesRemaining_ + i;
@@ -2557,24 +2567,24 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 	// User limiter (GLOBAL: after output gain, before safety clip)
 	if (limMode == 2)
 	{
-		if (buffer.getNumChannels() >= 2)
-			applyLimiter (buffer.getWritePointer (0), buffer.getWritePointer (1), numSamples,
+		if (mainBuffer.getNumChannels() >= 2)
+			applyLimiter (mainBuffer.getWritePointer (0), mainBuffer.getWritePointer (1), numSamples,
 			              limThreshLinStart, limThreshLin);
-		else if (buffer.getNumChannels() == 1)
-			applyLimiterMono (buffer.getWritePointer (0), numSamples,
+		else if (mainBuffer.getNumChannels() == 1)
+			applyLimiterMono (mainBuffer.getWritePointer (0), numSamples,
 			                  limThreshLinStart, limThreshLin);
 	}
 
 	// Invert Polarity / Stereo (GLOBAL mode: after Limiter GLOBAL, before safety clip)
 	{
-		const int nc = buffer.getNumChannels();
+		const int nc = mainBuffer.getNumChannels();
 		if (invPol == 2)
 			for (int ch = 0; ch < nc; ++ch)
-				juce::FloatVectorOperations::multiply (buffer.getWritePointer (ch), -1.0f, numSamples);
+				juce::FloatVectorOperations::multiply (mainBuffer.getWritePointer (ch), -1.0f, numSamples);
 		if (invStr == 2 && nc >= 2)
 		{
-			float* sL = buffer.getWritePointer (0);
-			float* sR = buffer.getWritePointer (1);
+			float* sL = mainBuffer.getWritePointer (0);
+			float* sR = mainBuffer.getWritePointer (1);
 			for (int n = 0; n < numSamples; ++n)
 				std::swap (sL[n], sR[n]);
 		}
@@ -2593,8 +2603,8 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 			{
 				diagOutCount = 0;
 				float outPeakL = 0.0f, outPeakR = 0.0f;
-				if (buffer.getNumChannels() >= 1) outPeakL = buffer.getMagnitude (0, 0, numSamples);
-				if (buffer.getNumChannels() >= 2) outPeakR = buffer.getMagnitude (1, 0, numSamples);
+				if (mainBuffer.getNumChannels() >= 1) outPeakL = mainBuffer.getMagnitude (0, 0, numSamples);
+				if (mainBuffer.getNumChannels() >= 2) outPeakR = mainBuffer.getMagnitude (1, 0, numSamples);
 				juce::String d;
 				d << "OUTPUT peakL=" << juce::String (outPeakL, 4) << " peakR=" << juce::String (outPeakR, 4)
 				  << " outputGain=" << juce::String (outputGain, 6)
@@ -2605,9 +2615,9 @@ void CABTRAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 		}
 #endif
 		constexpr float kSafetyLimit = 251.19f; // +48 dBFS - only catches runaways
-		for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
+		for (int ch = 0; ch < mainBuffer.getNumChannels(); ++ch)
 		{
-			auto* data = buffer.getWritePointer (ch);
+			auto* data = mainBuffer.getWritePointer (ch);
 			juce::FloatVectorOperations::clip (data, data, -kSafetyLimit, kSafetyLimit, numSamples);
 		}
 	}
@@ -3085,6 +3095,12 @@ void CABTRAudioProcessor::clearImpulseResponse (IRLoaderState& state)
 	state.impulseResponse.setSize (0, 0);
 	state.alignmentImpulseResponse.setSize (0, 0);
 	state.currentFilePath.clear();
+	{
+		const juce::SpinLock::ScopedLockType lock (state.irPreviewLock);
+		const auto nextRevision = state.irPreview.revision + 1;
+		state.irPreview = {};
+		state.irPreview.revision = nextRevision;
+	}
 	state.needsUpdate.store (false);
 	state.irSlopeDbPerOct.store (0.0f);
 	state.irLowResidualDb.store (0.0f);
@@ -3108,6 +3124,77 @@ void CABTRAudioProcessor::clearImpulseResponse (IRLoaderState& state)
 	state.pendingReso = state.lastReso.load();
 	state.lastChangeTime = 0;
 	state.lastReloadTime = 0;
+}
+
+CABTRAudioProcessor::IrPreview CABTRAudioProcessor::getIrPreview (int loaderIndex) const
+{
+	const auto& state = loaderIndex == 0 ? stateA : (loaderIndex == 1 ? stateB : stateC);
+	const juce::SpinLock::ScopedLockType lock (state.irPreviewLock);
+	return state.irPreview;
+}
+
+void CABTRAudioProcessor::publishIrPreview (IRLoaderState& state,
+	                                         const juce::File& source,
+	                                         double sampleRate)
+{
+	IrPreview next;
+	const int numSamples = state.impulseResponse.getNumSamples();
+	const int numChannels = state.impulseResponse.getNumChannels();
+	if (numSamples > 0 && numChannels > 0 && sampleRate > 0.0)
+	{
+		float peak = 0.0f;
+		for (int channel = 0; channel < numChannels; ++channel)
+			peak = juce::jmax (peak, state.impulseResponse.getMagnitude (channel, 0, numSamples));
+
+		int first = 0;
+		int last = numSamples - 1;
+		if (peak > 0.0f)
+		{
+			const float threshold = peak * 0.0001f;
+			auto audibleAt = [&] (int sample) noexcept
+			{
+				for (int channel = 0; channel < numChannels; ++channel)
+					if (std::abs (state.impulseResponse.getSample (channel, sample)) >= threshold)
+						return true;
+				return false;
+			};
+			while (first < last && ! audibleAt (first)) ++first;
+			while (last > first && ! audibleAt (last)) --last;
+		}
+
+		const int audibleLength = juce::jmax (1, last - first + 1);
+		const int context = juce::jmax (1, juce::roundToInt (audibleLength * 0.02f));
+		first = juce::jmax (0, first - context);
+		last = juce::jmin (numSamples - 1, last + context);
+		const int displayLength = juce::jmax (1, last - first + 1);
+		next.columns = juce::jmin (kIrPreviewColumns, displayLength);
+		const float visualDenominator = juce::jmax (peak, 0.1259f);
+
+		for (int column = 0; column < next.columns; ++column)
+		{
+			const int begin = first + static_cast<int> ((static_cast<juce::int64> (displayLength) * column) / next.columns);
+			const int end = first + static_cast<int> ((static_cast<juce::int64> (displayLength) * (column + 1)) / next.columns);
+			float minimum = 0.0f;
+			float maximum = 0.0f;
+			for (int channel = 0; channel < numChannels; ++channel)
+			{
+				const auto* samples = state.impulseResponse.getReadPointer (channel);
+				for (int sample = begin; sample < juce::jmax (begin + 1, end); ++sample)
+				{
+					minimum = juce::jmin (minimum, samples[sample]);
+					maximum = juce::jmax (maximum, samples[sample]);
+				}
+			}
+			next.minimum[static_cast<std::size_t> (column)] = juce::jlimit (-1.0f, 1.0f, minimum / visualDenominator);
+			next.maximum[static_cast<std::size_t> (column)] = juce::jlimit (-1.0f, 1.0f, maximum / visualDenominator);
+		}
+		next.durationMs = static_cast<float> (numSamples / sampleRate * 1000.0);
+		next.fileName = source.getFileName();
+	}
+
+	const juce::SpinLock::ScopedLockType lock (state.irPreviewLock);
+	next.revision = state.irPreview.revision + 1;
+	state.irPreview = std::move (next);
 }
 
 //==============================================================================
@@ -3512,6 +3599,7 @@ void CABTRAudioProcessor::loadImpulseResponse (IRLoaderState& state, const juce:
 
 	state.currentFilePath = filePath;
 	state.irSampleRate = reader->sampleRate;
+	publishIrPreview (state, irFile, reader->sampleRate);
 	state.needsUpdate = false;
 	state.lastChangeTime = 0;
 
@@ -3600,10 +3688,11 @@ static void applyOfflineDelaySamples (juce::AudioBuffer<float>& buffer, double s
 	spec.maximumBlockSize = static_cast<juce::uint32> (buffer.getNumSamples());
 	spec.numChannels = static_cast<juce::uint32> (buffer.getNumChannels());
 
-	juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::Lagrange3rd> delayLine { 192000 };
+	const int maximumDelay = juce::jmax (8, (int) std::ceil (juce::jmax (0.0f, targetDelaySamples)) + 4);
+	juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::Lagrange3rd> delayLine { maximumDelay };
 	delayLine.prepare (spec);
 	delayLine.reset();
-	delayLine.setDelay (juce::jlimit (0.0f, 191998.0f, targetDelaySamples));
+	delayLine.setDelay (juce::jlimit (0.0f, (float) maximumDelay - 2.0f, targetDelaySamples));
 
 	for (int i = 0; i < buffer.getNumSamples(); ++i)
 	{
@@ -5190,7 +5279,7 @@ void CABTRAudioProcessor::applyLoaderTonePosition (IRLoaderState& state, juce::A
 		state.chaosFilterParamSmoothReady = false;
 	}
 	{
-		constexpr float kSmoothCoeff = 0.9955f; // ~5ms @ 44.1kHz
+		const float kSmoothCoeff = TR::DSP::onePoleRetainFromTau (currentSampleRate, 0.005f);
 		const float oneMinusCoeff = 1.0f - kSmoothCoeff;
 		const float maxFreq = static_cast<float> (currentSampleRate) * 0.49f;
 		const bool processHp = hpOn || chaosFilterActive;
@@ -5421,13 +5510,18 @@ void CABTRAudioProcessor::processLoader (IRLoaderState& state,
 	const int expScLpSlope = juce::jlimit (kFilterSlopeMin, kFilterSlopeMax,
 	                                       loadRelaxedInt (pick (pExpScLpSlopeA, pExpScLpSlopeB, pExpScLpSlopeC), kExpScLpSlopeDefault));
 	const float expScGainDb = loadRelaxed (pick (pExpScGainA, pExpScGainB, pExpScGainC), kExpScGainDefault);
-	const float pan = loadRelaxed (pick (pPanA, pPanB, pPanC));
+	const int modulationBase = TR::CabModulation::loaderAInput + loaderIndex * 5;
+	const float pan = modulation.effectiveNativeAtSample (
+		modulationBase + 3, 0, loadRelaxed (pick (pPanA, pPanB, pPanC)));
 	const float fred = loadRelaxed (pick (pFredA, pFredB, pFredC));
 	const float pos = loadRelaxed (pick (pPosA, pPosB, pPosC));
 	const float variation = loadRelaxed (pick (pVariationA, pVariationB, pVariationC));
-	const float outDb = loadRelaxed (pick (pOutA, pOutB, pOutC));
-	const float inDb  = loadRelaxed (pick (pInA,  pInB,  pInC));
-	const float tiltDb = loadRelaxed (pick (pTiltA, pTiltB, pTiltC));
+	const float outDb = modulation.effectiveNativeAtSample (
+		modulationBase + 1, 0, loadRelaxed (pick (pOutA, pOutB, pOutC)));
+	const float inDb = modulation.effectiveNativeAtSample (
+		modulationBase, 0, loadRelaxed (pick (pInA, pInB, pInC)));
+	const float tiltDb = modulation.effectiveNativeAtSample (
+		modulationBase + 2, 0, loadRelaxed (pick (pTiltA, pTiltB, pTiltC)));
 	const bool chaosEnabled = loadRelaxedBool (pick (pChaosA, pChaosB, pChaosC));
 	const bool chaosFilterEnabled = loadRelaxedBool (pick (pChaosFilterA, pChaosFilterB, pChaosFilterC));
 	const float chaosAmt = loadRelaxed (pick (pChaosAmtA, pChaosAmtB, pChaosAmtC));
@@ -5443,7 +5537,30 @@ void CABTRAudioProcessor::processLoader (IRLoaderState& state,
 	float variationSizeOffset = 0.0f;
 	float variationAngleOffset = 0.0f;
 	float variationDistanceOffset = 0.0f;
-	if (! cleanMode)
+	const int variationBase = TR::CabModulation::variationSizeA + loaderIndex * 3;
+	const bool matrixVariation = modulation.destinationHasActiveRoutes (variationBase);
+	if (! cleanMode && matrixVariation)
+	{
+		const int lastSample = juce::jmax (0, numSamples - 1);
+		const float rawSizeOffset = modulation.effectiveNativeAtSample (
+			variationBase, lastSample, 0.0f);
+		const float rawAngleOffset = modulation.effectiveNativeAtSample (
+			variationBase + 1, lastSample, 0.0f);
+		const float rawDistanceOffset = modulation.effectiveNativeAtSample (
+			variationBase + 2, lastSample, 0.0f);
+		const float offsetSmoothCoeff = 1.0f - std::exp (
+			-static_cast<float> (numSamples) / (chaosParamSr * 0.020f));
+		state.variationSizeOffsetSmoothed += (rawSizeOffset
+			- state.variationSizeOffsetSmoothed) * offsetSmoothCoeff;
+		state.variationAngleOffsetSmoothed += (rawAngleOffset
+			- state.variationAngleOffsetSmoothed) * offsetSmoothCoeff;
+		state.variationDistanceOffsetSmoothed += (rawDistanceOffset
+			- state.variationDistanceOffsetSmoothed) * offsetSmoothCoeff;
+		variationSizeOffset = state.variationSizeOffsetSmoothed;
+		variationAngleOffset = state.variationAngleOffsetSmoothed;
+		variationDistanceOffset = state.variationDistanceOffsetSmoothed;
+	}
+	else if (! cleanMode)
 		advanceVariationState (state, variation, variationSmoothCoeff, numSamples,
 		                       variationSizeOffset, variationAngleOffset, variationDistanceOffset);
 
@@ -5563,7 +5680,7 @@ void CABTRAudioProcessor::processLoader (IRLoaderState& state,
 
 		// Exponential cutoff: 12kHz * exp(-pos * 2.08) -> pos=0->12kHz, pos=1->1.5kHz
 		const float cutoff = 12000.0f * std::exp (-posAmount * kDistDecay);
-		constexpr float kPosSmooth = 0.9955f;
+		const float kPosSmooth = TR::DSP::onePoleRetainFromTau (currentSampleRate, 0.005f);
 		state.smoothedPosFreq += (cutoff - state.smoothedPosFreq) * (1.0f - kPosSmooth);
 
 		// Recalculate if frequency changed significantly
@@ -6211,7 +6328,8 @@ void CABTRAudioProcessor::applyDelaySamples (juce::AudioBuffer<float>& buffer, f
 	auto* const* writeChannels = buffer.getArrayOfWritePointers();
 	
 	// Set target offset with smoothing (prevents clicks when changing offset)
-	smoother.setTargetValue (juce::jlimit (0.0f, 191998.0f, targetDelaySamples));
+	const float maximumDelay = (float) juce::jmax (0, delayLine.getMaximumDelayInSamples() - 2);
+	smoother.setTargetValue (juce::jlimit (0.0f, maximumDelay, targetDelaySamples));
 
 	// Keep the offset line continuously fed even at zero. The output itself must
 	// remain a true wet-only offset; blending dry here creates combing at small
@@ -6622,7 +6740,7 @@ bool CABTRAudioProcessor::hasEditor() const
 
 juce::AudioProcessorEditor* CABTRAudioProcessor::createEditor()
 {
-    return new CABTRAudioProcessorEditor (*this);
+    return CABTR::UIV2::createEditor (*this);
 }
 
 //==============================================================================
@@ -6772,38 +6890,6 @@ void CABTRAudioProcessor::timerCallback()
 	}
 }
 
-//==============================================================================
-// UI state persistence (non-automatable collapse state)
-//==============================================================================
-void CABTRAudioProcessor::setUiIoExpanded (int loaderIndex, bool expanded)
-{
-	const char* keys[] = { UiStateKeys::ioExpandedA, UiStateKeys::ioExpandedB, UiStateKeys::ioExpandedC };
-	if (loaderIndex >= 0 && loaderIndex < 3)
-		parameters.state.setProperty (keys[loaderIndex], expanded, nullptr);
-}
-
-bool CABTRAudioProcessor::getUiIoExpanded (int loaderIndex) const noexcept
-{
-	const char* keys[] = { UiStateKeys::ioExpandedA, UiStateKeys::ioExpandedB, UiStateKeys::ioExpandedC };
-	if (loaderIndex >= 0 && loaderIndex < 3)
-	{
-		const auto fromState = parameters.state.getProperty (keys[loaderIndex]);
-		if (! fromState.isVoid()) return (bool) fromState;
-	}
-	return false;
-}
-
-void CABTRAudioProcessor::setUiFirstVisibleLoaderIndex (int loaderIndex)
-{
-	parameters.state.setProperty (UiStateKeys::firstVisibleLoader,
-	                              juce::jlimit (0, 2, loaderIndex), nullptr);
-}
-
-int CABTRAudioProcessor::getUiFirstVisibleLoaderIndex() const noexcept
-{
-	return juce::jlimit (0, 2, static_cast<int> (parameters.state.getProperty (UiStateKeys::firstVisibleLoader, 0)));
-}
-
 void CABTRAudioProcessor::setDryAlignModeEnabled (bool enabled)
 {
 	dryAlignModeEnabled_.store (enabled, std::memory_order_release);
@@ -6817,6 +6903,64 @@ bool CABTRAudioProcessor::isDryAlignModeEnabled() const noexcept
 	return dryAlignModeEnabled_.load (std::memory_order_acquire);
 }
 
+void CABTRAudioProcessor::setVariationInstanceSeed (juce::int64 seed) noexcept
+{
+	if (seed == 0 || seed == variationInstanceSeed_)
+		return;
+	variationInstanceSeed_ = seed;
+	resetAllVariationStates();
+}
+
+TR::Modulation::State CABTRAudioProcessor::modulationState() const
+{
+	return modulation.state();
+}
+
+bool CABTRAudioProcessor::setModulationState (const TR::Modulation::State& state)
+{
+	if (! modulation.setState (state)) return false;
+	if (! TR::Modulation::replaceStateInParent (parameters.state, state)) return false;
+	updateHostDisplay();
+	return true;
+}
+
+std::uint64_t CABTRAudioProcessor::modulationStateGeneration() const noexcept
+{
+	return modulation.stateGeneration();
+}
+
+std::array<float, TR::Modulation::macroCount>
+CABTRAudioProcessor::modulationMacroValues() const noexcept
+{
+	std::array<float, TR::Modulation::macroCount> result {};
+	for (int macro = 0; macro < TR::Modulation::macroCount; ++macro)
+		if (const auto* value = parameters.getRawParameterValue (
+			TR::Modulation::Integration::macroParameterId (macro)))
+			result[(size_t) macro] = value->load (std::memory_order_relaxed);
+	return result;
+}
+
+void CABTRAudioProcessor::setModulationMacroValue (int macro, float value)
+{
+	if (! juce::isPositiveAndBelow (macro, TR::Modulation::macroCount)) return;
+	if (auto* parameter = parameters.getParameter (
+		TR::Modulation::Integration::macroParameterId (macro)))
+		parameter->setValueNotifyingHost (
+			parameter->convertTo0to1 (juce::jlimit (0.0f, 1.0f, value)));
+}
+
+bool CABTRAudioProcessor::modulationDestinationValues (
+	juce::StringRef id, float& base, float& effective) const noexcept
+{
+	return modulation.destinationValues (id, base, effective);
+}
+
+TR::Modulation::Runtime::TelemetrySnapshot
+CABTRAudioProcessor::modulationTelemetry() const noexcept
+{
+	return modulation.telemetry();
+}
+
 //==============================================================================
 void CABTRAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
@@ -6828,6 +6972,8 @@ void CABTRAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
 	state.setProperty ("irPathB", stateB.currentFilePath, nullptr);
 	state.setProperty ("irPathC", stateC.currentFilePath, nullptr);
 	state.setProperty (kVariationInstanceSeedProperty, juce::String (variationInstanceSeed_), nullptr);
+	TR::StateCanonicalization::removeRetiredVisualState (state);
+	TR::Modulation::replaceStateInParent (state, modulation.state());
 	
 	// Convert to XML and save
 	auto xml = state.createXml();
@@ -6844,6 +6990,11 @@ void CABTRAudioProcessor::setStateInformation (const void* data, int sizeInBytes
 		auto state = juce::ValueTree::fromXml (*xml);
 		if (state.isValid())
 		{
+			TR::StateCanonicalization::removeRetiredVisualState (state);
+			const auto modulationResult = TR::Modulation::readStateFromParent (state);
+			if (! modulationResult.ok || ! modulation.setState (modulationResult.state))
+				return;
+			TR::Modulation::replaceStateInParent (state, modulationResult.state);
 			// Restore APVTS parameters
 			parameters.replaceState (state);
 			const bool restoredDryAlignMode = (bool) parameters.state.getProperty (UiStateKeys::dryAlignMode, false);
@@ -6876,9 +7027,6 @@ void CABTRAudioProcessor::setStateInformation (const void* data, int sizeInBytes
 			restoreIrPath (stateB, pathB);
 			restoreIrPath (stateC, pathC);
 			
-			// Update UI file display labels
-			if (auto* editor = dynamic_cast<CABTRAudioProcessorEditor*> (getActiveEditor()))
-				editor->updateFileDisplayLabels (stateA.currentFilePath, stateB.currentFilePath, stateC.currentFilePath);
 		}
 	}
 }

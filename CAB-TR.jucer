@@ -1,0 +1,109 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<JUCERPROJECT id="mnqldV" name="CAB-TR" projectType="audioplug" useAppConfig="0"
+              version="1.4.0" companyName="NMSTR" companyWebsite="https://github.com/lmaser/CAB-TR"
+              addUsingNamespaceToJuceHeader="0" jucerFormatVersion="1"
+              cppLanguageStandard="20" pluginWantsMidiInput="1"
+              pluginCharacteristicsValue="pluginWantsMidiIn">
+  <MAINGROUP id="nr8T1D" name="CAB-TR">
+    <GROUP id="cabSource" name="Source">
+      <FILE id="cabProcessorC" name="PluginProcessor.cpp" compile="1" resource="0" file="Source/PluginProcessor.cpp"/>
+      <FILE id="cabProcessorH" name="PluginProcessor.h" compile="0" resource="0" file="Source/PluginProcessor.h"/>
+      <FILE id="cabThreadedH" name="ThreadedConvolver.h" compile="0" resource="0" file="Source/ThreadedConvolver.h"/>
+      <GROUP id="cabModulation" name="Modulation">
+        <FILE id="cabModCfgC" name="CabModulationConfig.cpp" compile="1" resource="0" file="Source/Modulation/CabModulationConfig.cpp"/>
+        <FILE id="cabModCfgH" name="CabModulationConfig.h" compile="0" resource="0" file="Source/Modulation/CabModulationConfig.h"/>
+      </GROUP>
+      <GROUP id="cabUiV2" name="UIV2">
+        <FILE id="cabUiDefC" name="CabUiDefinition.cpp" compile="1" resource="0" file="Source/UIV2/CabUiDefinition.cpp"/>
+        <FILE id="cabUiDefH" name="CabUiDefinition.h" compile="0" resource="0" file="Source/UIV2/CabUiDefinition.h"/>
+        <FILE id="cabUiBackC" name="CabBackendBindings.cpp" compile="1" resource="0" file="Source/UIV2/CabBackendBindings.cpp"/>
+        <FILE id="cabUiBackH" name="CabBackendBindings.h" compile="0" resource="0" file="Source/UIV2/CabBackendBindings.h"/>
+        <FILE id="cabUiFactC" name="CabV2EditorFactory.cpp" compile="1" resource="0" file="Source/UIV2/CabV2EditorFactory.cpp"/>
+        <FILE id="cabUiFactH" name="CabV2EditorFactory.h" compile="0" resource="0" file="Source/UIV2/CabV2EditorFactory.h"/>
+      </GROUP>
+    </GROUP>
+    <GROUP id="cabFftConvolver" name="FFTConvolver">
+      <FILE id="cabAudioFftC" name="AudioFFT.cpp" compile="1" resource="0" file="ThirdParty/FFTConvolver/AudioFFT.cpp"/>
+      <FILE id="cabAudioFftH" name="AudioFFT.h" compile="0" resource="0" file="ThirdParty/FFTConvolver/AudioFFT.h"/>
+      <FILE id="cabFftConvC" name="FFTConvolver.cpp" compile="1" resource="0" file="ThirdParty/FFTConvolver/FFTConvolver.cpp"/>
+      <FILE id="cabFftConvH" name="FFTConvolver.h" compile="0" resource="0" file="ThirdParty/FFTConvolver/FFTConvolver.h"/>
+      <FILE id="cabTwoStageC" name="TwoStageFFTConvolver.cpp" compile="1" resource="0" file="ThirdParty/FFTConvolver/TwoStageFFTConvolver.cpp"/>
+      <FILE id="cabTwoStageH" name="TwoStageFFTConvolver.h" compile="0" resource="0" file="ThirdParty/FFTConvolver/TwoStageFFTConvolver.h"/>
+      <FILE id="cabFftUtilC" name="Utilities.cpp" compile="1" resource="0" file="ThirdParty/FFTConvolver/Utilities.cpp"/>
+      <FILE id="cabFftUtilH" name="Utilities.h" compile="0" resource="0" file="ThirdParty/FFTConvolver/Utilities.h"/>
+    </GROUP>
+    <GROUP id="cabSharedLoaderUi" name="TR-Shared LoaderUIV2">
+      <FILE id="cabLoaderRootC" name="TRLoaderUIV2.cpp" compile="1" resource="0" file="../TR-Shared/LoaderUIV2/TRLoaderUIV2.cpp"/>
+      <FILE id="cabLoaderRootH" name="TRLoaderUIV2.h" compile="0" resource="0" file="../TR-Shared/LoaderUIV2/TRLoaderUIV2.h"/>
+      <FILE id="cabLoaderRunC" name="LoaderUiRuntime.cpp" compile="1" resource="0" file="../TR-Shared/LoaderUIV2/Runtime/LoaderUiRuntime.cpp"/>
+      <FILE id="cabLoaderRunH" name="LoaderUiRuntime.h" compile="0" resource="0" file="../TR-Shared/LoaderUIV2/Runtime/LoaderUiRuntime.h"/>
+      <FILE id="cabLoaderHostC" name="LoaderEditorHost.cpp" compile="1" resource="0" file="../TR-Shared/LoaderUIV2/Runtime/LoaderEditorHost.cpp"/>
+      <FILE id="cabLoaderHostH" name="LoaderEditorHost.h" compile="0" resource="0" file="../TR-Shared/LoaderUIV2/Runtime/LoaderEditorHost.h"/>
+      <FILE id="cabLoaderNavC" name="LoaderScopeNavigator.cpp" compile="1" resource="0" file="../TR-Shared/LoaderUIV2/Components/LoaderScopeNavigator.cpp"/>
+      <FILE id="cabLoaderNavH" name="LoaderScopeNavigator.h" compile="0" resource="0" file="../TR-Shared/LoaderUIV2/Components/LoaderScopeNavigator.h"/>
+    </GROUP>
+    <GROUP id="cabSharedSimpleUi" name="TR-Shared SimpleUIV2">
+      <FILE id="cabSimpleRootC" name="TRSimpleUIV2.cpp" compile="1" resource="0" file="../TR-Shared/SimpleUIV2/TRSimpleUIV2.cpp"/>
+      <FILE id="cabSimpleRootH" name="TRSimpleUIV2.h" compile="0" resource="0" file="../TR-Shared/SimpleUIV2/TRSimpleUIV2.h"/>
+      <FILE id="cabSimpleSettingsC" name="SimpleGlobalSettings.cpp" compile="1" resource="0" file="../TR-Shared/SimpleUIV2/Runtime/SimpleGlobalSettings.cpp"/>
+      <FILE id="cabSimplePresetC" name="TRPresetManager.cpp" compile="1" resource="0" file="../TR-Shared/SimpleUIV2/Preset/TRPresetManager.cpp"/>
+      <FILE id="cabSimpleLookC" name="SimpleV2LookAndFeel.cpp" compile="1" resource="0" file="../TR-Shared/SimpleUIV2/Style/SimpleV2LookAndFeel.cpp"/>
+      <FILE id="cabSimpleControlC" name="SimpleDescriptorControl.cpp" compile="1" resource="0" file="../TR-Shared/SimpleUIV2/Components/SimpleDescriptorControl.cpp"/>
+      <FILE id="cabSimpleDetailC" name="SimpleDetailPanel.cpp" compile="1" resource="0" file="../TR-Shared/SimpleUIV2/Components/SimpleDetailPanel.cpp"/>
+      <FILE id="cabSimpleBrowserC" name="SimplePresetBrowser.cpp" compile="1" resource="0" file="../TR-Shared/SimpleUIV2/Components/SimplePresetBrowser.cpp"/>
+      <FILE id="cabSimplePanelC" name="SimpleSettingsPanel.cpp" compile="1" resource="0" file="../TR-Shared/SimpleUIV2/Components/SimpleSettingsPanel.cpp"/>
+    </GROUP>
+    <GROUP id="cabSharedModulation" name="TR-Shared Modulation">
+      <FILE id="cabModStateC" name="TRModulationState.cpp" compile="1" resource="0" file="../TR-Shared/Modulation/State/TRModulationState.cpp"/>
+      <FILE id="cabModStateH" name="TRModulationState.h" compile="0" resource="0" file="../TR-Shared/Modulation/State/TRModulationState.h"/>
+      <FILE id="cabModRuntimeC" name="TRModulationRuntime.cpp" compile="1" resource="0" file="../TR-Shared/Modulation/Runtime/TRModulationRuntime.cpp"/>
+      <FILE id="cabModRuntimeH" name="TRModulationRuntime.h" compile="0" resource="0" file="../TR-Shared/Modulation/Runtime/TRModulationRuntime.h"/>
+      <FILE id="cabModBridgeC" name="TRParameterModulationBridge.cpp" compile="1" resource="0" file="../TR-Shared/Modulation/Integration/TRParameterModulationBridge.cpp"/>
+      <FILE id="cabModBridgeH" name="TRParameterModulationBridge.h" compile="0" resource="0" file="../TR-Shared/Modulation/Integration/TRParameterModulationBridge.h"/>
+      <FILE id="cabModWorkC" name="TRModulationWorkspace.cpp" compile="1" resource="0" file="../TR-Shared/Modulation/UI/TRModulationWorkspace.cpp"/>
+      <FILE id="cabModWorkH" name="TRModulationWorkspace.h" compile="0" resource="0" file="../TR-Shared/Modulation/UI/TRModulationWorkspace.h"/>
+      <FILE id="cabModSimpleC" name="TRSimpleModulationWorkspace.cpp" compile="1" resource="0" file="../TR-Shared/Modulation/UI/TRSimpleModulationWorkspace.cpp"/>
+      <FILE id="cabModSimpleH" name="TRSimpleModulationWorkspace.h" compile="0" resource="0" file="../TR-Shared/Modulation/UI/TRSimpleModulationWorkspace.h"/>
+    </GROUP>
+  </MAINGROUP>
+  <MODULES>
+    <MODULE id="juce_audio_basics" showAllCode="1" useLocalCopy="0" useGlobalPath="1"/>
+    <MODULE id="juce_audio_devices" showAllCode="1" useLocalCopy="0" useGlobalPath="1"/>
+    <MODULE id="juce_audio_formats" showAllCode="1" useLocalCopy="0" useGlobalPath="1"/>
+    <MODULE id="juce_audio_plugin_client" showAllCode="1" useLocalCopy="0" useGlobalPath="1"/>
+    <MODULE id="juce_audio_processors" showAllCode="1" useLocalCopy="0" useGlobalPath="1"/>
+    <MODULE id="juce_audio_utils" showAllCode="1" useLocalCopy="0" useGlobalPath="1"/>
+    <MODULE id="juce_core" showAllCode="1" useLocalCopy="0" useGlobalPath="1"/>
+    <MODULE id="juce_data_structures" showAllCode="1" useLocalCopy="0" useGlobalPath="1"/>
+    <MODULE id="juce_dsp" showAllCode="1" useLocalCopy="0" useGlobalPath="1"/>
+    <MODULE id="juce_events" showAllCode="1" useLocalCopy="0" useGlobalPath="1"/>
+    <MODULE id="juce_graphics" showAllCode="1" useLocalCopy="0" useGlobalPath="1"/>
+    <MODULE id="juce_gui_basics" showAllCode="1" useLocalCopy="0" useGlobalPath="1"/>
+    <MODULE id="juce_gui_extra" showAllCode="1" useLocalCopy="0" useGlobalPath="1"/>
+  </MODULES>
+  <JUCEOPTIONS JUCE_STRICT_REFCOUNTEDPOINTER="1" JUCE_VST3_CAN_REPLACE_VST2="0"/>
+  <EXPORTFORMATS>
+    <VS2022 targetFolder="Builds/VisualStudio2022">
+      <CONFIGURATIONS>
+        <CONFIGURATION isDebug="1" name="Debug" targetName="CAB-TR"/>
+        <CONFIGURATION isDebug="0" name="Release" targetName="CAB-TR" optimisation="3"/>
+      </CONFIGURATIONS>
+      <MODULEPATHS>
+        <MODULEPATH id="juce_audio_basics" path="C:/Program Files/JUCE/modules"/>
+        <MODULEPATH id="juce_audio_devices" path="C:/Program Files/JUCE/modules"/>
+        <MODULEPATH id="juce_audio_formats" path="C:/Program Files/JUCE/modules"/>
+        <MODULEPATH id="juce_audio_plugin_client" path="C:/Program Files/JUCE/modules"/>
+        <MODULEPATH id="juce_audio_processors" path="C:/Program Files/JUCE/modules"/>
+        <MODULEPATH id="juce_audio_utils" path="C:/Program Files/JUCE/modules"/>
+        <MODULEPATH id="juce_core" path="C:/Program Files/JUCE/modules"/>
+        <MODULEPATH id="juce_data_structures" path="C:/Program Files/JUCE/modules"/>
+        <MODULEPATH id="juce_dsp" path="C:/Program Files/JUCE/modules"/>
+        <MODULEPATH id="juce_events" path="C:/Program Files/JUCE/modules"/>
+        <MODULEPATH id="juce_graphics" path="C:/Program Files/JUCE/modules"/>
+        <MODULEPATH id="juce_gui_basics" path="C:/Program Files/JUCE/modules"/>
+        <MODULEPATH id="juce_gui_extra" path="C:/Program Files/JUCE/modules"/>
+      </MODULEPATHS>
+    </VS2022>
+  </EXPORTFORMATS>
+</JUCERPROJECT>

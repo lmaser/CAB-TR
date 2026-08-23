@@ -2,6 +2,10 @@
 
 #include <JuceHeader.h>
 #include "ThreadedConvolver.h"
+#include "../../TR-Shared/SimpleDSP/TRLimiterBank.h"
+#include "../../TR-Shared/SimpleDSP/TRStateCanonicalization.h"
+#include "../../TR-Shared/SimpleDSP/TRTemporalDSP.h"
+#include "Modulation/CabModulationConfig.h"
 #include <array>
 #include <atomic>
 #include <vector>
@@ -202,40 +206,20 @@ public:
 	// Limiter
 	static constexpr const char* kParamLimThreshold = "lim_threshold";
 	static constexpr const char* kParamLimMode      = "lim_mode";
+	static constexpr const char* kParamLimQuality   = "lim_quality";
 
 	// Invert Polarity / Invert Stereo
 	static constexpr const char* kParamInvPol       = "inv_pol";
 	static constexpr const char* kParamInvStr       = "inv_str";
 
 	// ============================================================================
-	//  UI State Parameters (hidden from DAW automation)
-	// ============================================================================
-	static constexpr const char* kParamUiWidth      = "ui_width";
-	static constexpr const char* kParamUiHeight     = "ui_height";
-	static constexpr const char* kParamUiPalette    = "ui_palette";
-	static constexpr const char* kParamUiFxTail     = "ui_fx_tail";
-	static constexpr const char* kParamUiIoFx       = "ui_io_fx";
-	static constexpr const char* kParamUiColor0     = "ui_color0";
-	static constexpr const char* kParamUiColor1     = "ui_color1";
-	static constexpr const char* kParamUiColor2     = "ui_color2";
-	static constexpr const char* kParamUiColor3     = "ui_color3";
-
-	// ============================================================================
 	//  UI State Keys (non-automatable, stored in APVTS tree)
 	// ============================================================================
 	struct UiStateKeys
 	{
-		static constexpr const char* ioExpandedA = "uiIoExpandedA";
-		static constexpr const char* ioExpandedB = "uiIoExpandedB";
-		static constexpr const char* ioExpandedC = "uiIoExpandedC";
-		static constexpr const char* firstVisibleLoader = "uiFirstVisibleLoader";
 		static constexpr const char* dryAlignMode = "uiDryAlignMode";
 	};
 
-	void  setUiIoExpanded (int loaderIndex, bool expanded);
-	bool  getUiIoExpanded (int loaderIndex) const noexcept;
-	void  setUiFirstVisibleLoaderIndex (int loaderIndex);
-	int   getUiFirstVisibleLoaderIndex() const noexcept;
 	void  setDryAlignModeEnabled (bool enabled);
 	bool  isDryAlignModeEnabled() const noexcept;
 
@@ -269,6 +253,7 @@ public:
 	static constexpr float kLimThresholdMax     =   0.0f;
 	static constexpr float kLimThresholdDefault =   0.0f;
 	static constexpr int   kLimModeDefault      = 0;
+	static constexpr int   kLimQualityDefault   = 0;
 
 	// Invert Polarity / Invert Stereo defaults
 	static constexpr int   kInvPolDefault       = 0;   // 0=NONE  1=WET  2=GLOBAL
@@ -442,100 +427,14 @@ public:
 	//  Public API - Parameter access
 	// ============================================================================
 	juce::AudioProcessorValueTreeState& getValueTreeState() { return parameters; }
-
-	// ============================================================================
-	//  UI State Accessors
-	// ============================================================================
-	int getUiEditorWidth() const
-	{
-		if (auto* p = parameters.getRawParameterValue (kParamUiWidth))
-			return juce::jlimit (360, 1080, static_cast<int> (*p));
-		return 360;
-	}
-
-	int getUiEditorHeight() const
-	{
-		return 752;
-	}
-
-	void setUiEditorSize (int w, int h)
-	{
-		const int safeW = juce::jlimit (360, 1080, w);
-		const int safeH = 752;
-		if (auto* pw = parameters.getParameter (kParamUiWidth))
-			pw->setValueNotifyingHost (pw->convertTo0to1 (static_cast<float> (safeW)));
-		if (auto* ph = parameters.getParameter (kParamUiHeight))
-			ph->setValueNotifyingHost (ph->convertTo0to1 (static_cast<float> (safeH)));
-		juce::ignoreUnused (h);
-	}
-
-	bool getUiUseCustomPalette() const
-	{
-		if (auto* p = parameters.getRawParameterValue (kParamUiPalette))
-			return static_cast<int> (*p) != 0;
-		return false;
-	}
-
-	void setUiUseCustomPalette (bool useCustom)
-	{
-		if (auto* p = parameters.getParameter (kParamUiPalette))
-			p->setValueNotifyingHost (useCustom ? 1.0f : 0.0f);
-	}
-
-	bool getUiFxTailEnabled() const
-	{
-		if (auto* p = parameters.getRawParameterValue (kParamUiFxTail))
-			return static_cast<bool> (*p);
-		return false;
-	}
-
-	void setUiFxTailEnabled (bool enabled)
-	{
-		if (auto* p = parameters.getParameter (kParamUiFxTail))
-			p->setValueNotifyingHost (enabled ? 1.0f : 0.0f);
-	}
-
-	bool getUiIoFxEnabled() const
-	{
-		if (auto* p = parameters.getRawParameterValue (kParamUiIoFx))
-			return static_cast<bool> (*p);
-		return true;
-	}
-
-	void setUiIoFxEnabled (bool enabled)
-	{
-		if (auto* p = parameters.getParameter (kParamUiIoFx))
-			p->setValueNotifyingHost (enabled ? 1.0f : 0.0f);
-	}
-
-	juce::Colour getUiCustomPaletteColour (int index) const
-	{
-		static constexpr juce::uint32 fallback[] = { 0x00FF00u, 0x000000u, 0x0000FFu, 0xFF0000u };
-		const char* ids[] = { kParamUiColor0, kParamUiColor1, kParamUiColor2, kParamUiColor3 };
-		if (index < 0 || index >= 4)
-			return juce::Colours::green;
-
-		if (auto* p = parameters.getRawParameterValue (ids[index]))
-		{
-			const auto rgb = static_cast<juce::uint32> (*p);
-			return juce::Colour (0xFF000000 | rgb);
-		}
-		return juce::Colour (0xFF000000 | fallback[index]);
-	}
-
-	void setUiCustomPaletteColour (int index, juce::Colour colour)
-	{
-		const char* ids[] = { kParamUiColor0, kParamUiColor1, kParamUiColor2, kParamUiColor3 };
-		if (index < 0 || index >= 4)
-			return;
-
-		if (auto* p = parameters.getParameter (ids[index]))
-		{
-			const auto rgb = colour.getARGB() & 0x00FFFFFF;
-			const float normalized = static_cast<float> (rgb) / static_cast<float> (0xFFFFFF);
-			p->setValueNotifyingHost (normalized);
-		}
-	}
+	TR::Modulation::State modulationState() const;
+	bool setModulationState (const TR::Modulation::State&);
+	std::uint64_t modulationStateGeneration() const noexcept;
+	std::array<float, TR::Modulation::macroCount> modulationMacroValues() const noexcept;
+	void setModulationMacroValue (int macro, float value);
+	TR::Modulation::Runtime::TelemetrySnapshot modulationTelemetry() const noexcept;
+	bool modulationDestinationValues (juce::StringRef id, float& base,
+	                                  float& effective) const noexcept;
 
 	float getLoaderInputMeterPeak (int loaderIndex) const noexcept
 	{
@@ -550,6 +449,19 @@ public:
 	float getGlobalInputMeterPeak() const noexcept  { return globalInputMeterPeak_.load (std::memory_order_relaxed); }
 	float getGlobalOutputMeterPeak() const noexcept { return globalOutputMeterPeak_.load (std::memory_order_relaxed); }
 
+	static constexpr int kIrPreviewColumns = 192;
+	struct IrPreview
+	{
+		std::array<float, kIrPreviewColumns> minimum {};
+		std::array<float, kIrPreviewColumns> maximum {};
+		int columns = 0;
+		float durationMs = 0.0f;
+		juce::String fileName;
+		juce::uint64 revision = 0;
+	};
+
+	IrPreview getIrPreview (int loaderIndex) const;
+
 	// ============================================================================
 	//  DSP State - IR Convolution (public for editor access)
 	// ============================================================================
@@ -560,7 +472,9 @@ public:
 		StereoThreadedConvolver convolution;
 		std::atomic<bool> needsUpdate { false };
 		juce::String currentFilePath;
-		double irSampleRate = 44100.0;  // Sample rate of stored impulseResponse buffer
+		double irSampleRate = 0.0;  // Sample rate of stored impulseResponse buffer
+		mutable juce::SpinLock irPreviewLock;
+		IrPreview irPreview;
 		
 		// Filter states (6/12/24 dB/oct slope-selectable)
 		juce::dsp::ProcessorDuplicator<juce::dsp::IIR::Filter<float>, 
@@ -575,9 +489,9 @@ public:
 		                                juce::dsp::IIR::Coefficients<float>> posFilter;
 		
 		// Offset line for phase alignment (max 1 second)
-		juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::Lagrange3rd> delayLine { 192000 };
+		juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::Lagrange3rd> delayLine { 1 };
 		juce::SmoothedValue<float> smoothedDelay { 0.0f }; // Offset smoothing for click-free glide
-		juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::Lagrange3rd> dryDelayLine { 192000 };
+		juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::Lagrange3rd> dryDelayLine { 1 };
 		juce::SmoothedValue<float> smoothedDryDelay { 0.0f };
 		
 		// Cache last parameter values to detect changes and reload IR
@@ -761,11 +675,15 @@ public:
 	//  Helper methods (public for editor to trigger IR loading)
 	// ============================================================================
 	void loadImpulseResponse (IRLoaderState& state, const juce::String& filePath);
+	void publishIrPreview (IRLoaderState& state, const juce::File& source, double sampleRate);
 	void clearImpulseResponse (IRLoaderState& state);
 	bool exportCombinedIR (double targetSampleRate, int formatType,
 	                       double maxLengthSec, bool trimSilence,
 	                       bool normalizeOutput, bool minimumPhase,
 	                       const juce::File& outputFile);
+	juce::int64 getVariationInstanceSeed() const noexcept { return variationInstanceSeed_; }
+	void setVariationInstanceSeed (juce::int64 seed) noexcept;
+	friend struct CabVariationParityTestAccess;
 
 private:
 	// Timer callback to monitor parameter changes
@@ -775,8 +693,10 @@ private:
 	// ============================================================================
 	juce::AudioProcessorValueTreeState parameters;
 	juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
+	TR::Modulation::Integration::ParameterModulationBridge modulation;
+	TR::Modulation::Runtime::MidiEventBuffer modulationMidiEvents;
 
-	double currentSampleRate = 44100.0;
+	double currentSampleRate = 0.0;
 	int currentBlockSize = 512;
 	juce::int64 variationInstanceSeed_ = 0;
 
@@ -912,6 +832,7 @@ private:
 	std::atomic<float>* pTrim  = nullptr;
 	std::atomic<float>* pLimThreshold = nullptr;
 	std::atomic<float>* pLimMode     = nullptr;
+	std::atomic<float>* pLimQuality  = nullptr;
 	std::atomic<float>* pInvPol      = nullptr;
 	std::atomic<float>* pInvStr      = nullptr;
 	std::atomic<float>* pMixMode     = nullptr;
@@ -950,108 +871,22 @@ private:
 	float normSmoothedGain_  = 1.0f;
 	int   normWarmupSamples_ = 0;    // samples since peak follower activated
 
-	// Dual-stage transparent peak limiter
-	static constexpr float kLimFloor = 1.0e-12f;
-	float limEnv1_[2] = { kLimFloor, kLimFloor };
-	float limEnv2_[2] = { kLimFloor, kLimFloor };
-	float limAtt1_  = 0.0f;
-	float limRel1_  = 0.0f;
-	float limRel2_  = 0.0f;
+	TR::DSP::LimiterBank limiterBank_;
 
 	inline void applyLimiter (float* leftData, float* rightData, int numSamples,
 	                         float thresholdGainStart, float thresholdGainEnd) noexcept
 	{
-		if (numSamples <= 0)
-			return;
-
-		float thresholdGain = thresholdGainStart;
-		const float thresholdStep = (thresholdGainEnd - thresholdGainStart) / static_cast<float> (numSamples);
-
-		for (int i = 0; i < numSamples; ++i)
-		{
-			const float peakL = std::abs (leftData[i]);
-			const float peakR = std::abs (rightData[i]);
-
-			// Stage 1 - leveler (2 ms attack, 10 ms release)
-			for (int ch = 0; ch < 2; ++ch)
-			{
-				const float p = (ch == 0) ? peakL : peakR;
-				if (p > limEnv1_[ch])
-					limEnv1_[ch] = limAtt1_ * limEnv1_[ch] + (1.0f - limAtt1_) * p;
-				else
-					limEnv1_[ch] = limRel1_ * limEnv1_[ch] + (1.0f - limRel1_) * p;
-				if (limEnv1_[ch] < kLimFloor) limEnv1_[ch] = kLimFloor;
-			}
-
-			// Stage 2 - brickwall (instant attack, 100 ms release)
-			for (int ch = 0; ch < 2; ++ch)
-			{
-				const float p = (ch == 0) ? peakL : peakR;
-				if (p > limEnv2_[ch])
-					limEnv2_[ch] = p;
-				else
-					limEnv2_[ch] = limRel2_ * limEnv2_[ch] + (1.0f - limRel2_) * p;
-				if (limEnv2_[ch] < kLimFloor) limEnv2_[ch] = kLimFloor;
-			}
-
-			// Stereo-linked gain reduction
-			float gr = 1.0f;
-			const float maxEnv1 = juce::jmax (limEnv1_[0], limEnv1_[1]);
-			const float maxEnv2 = juce::jmax (limEnv2_[0], limEnv2_[1]);
-			if (maxEnv1 > thresholdGain)
-				gr = juce::jmin (gr, thresholdGain / maxEnv1);
-			if (maxEnv2 > thresholdGain)
-				gr = juce::jmin (gr, thresholdGain / maxEnv2);
-
-			leftData[i]  *= gr;
-			rightData[i] *= gr;
-			thresholdGain += thresholdStep;
-		}
+		limiterBank_.processGlobalStereoBuffer (leftData, rightData, numSamples,
+		                                        thresholdGainStart, thresholdGainEnd,
+		                                        TR::DSP::LimiterBank::ThresholdRamp::exclusiveEndDivision);
 	}
 
 	inline void applyLimiterMono (float* data, int numSamples,
 	                              float thresholdGainStart, float thresholdGainEnd) noexcept
 	{
-		if (numSamples <= 0)
-			return;
-
-		float thresholdGain = thresholdGainStart;
-		const float thresholdStep = (thresholdGainEnd - thresholdGainStart) / static_cast<float> (numSamples);
-
-		for (int i = 0; i < numSamples; ++i)
-		{
-			const float peak = std::abs (data[i]);
-
-			// Keep both internal detector lanes coherent with dual-mono use.
-			for (int ch = 0; ch < 2; ++ch)
-			{
-				if (peak > limEnv1_[ch])
-					limEnv1_[ch] = limAtt1_ * limEnv1_[ch] + (1.0f - limAtt1_) * peak;
-				else
-					limEnv1_[ch] = limRel1_ * limEnv1_[ch] + (1.0f - limRel1_) * peak;
-				if (limEnv1_[ch] < kLimFloor) limEnv1_[ch] = kLimFloor;
-			}
-
-			for (int ch = 0; ch < 2; ++ch)
-			{
-				if (peak > limEnv2_[ch])
-					limEnv2_[ch] = peak;
-				else
-					limEnv2_[ch] = limRel2_ * limEnv2_[ch] + (1.0f - limRel2_) * peak;
-				if (limEnv2_[ch] < kLimFloor) limEnv2_[ch] = kLimFloor;
-			}
-
-			float gr = 1.0f;
-			const float maxEnv1 = juce::jmax (limEnv1_[0], limEnv1_[1]);
-			const float maxEnv2 = juce::jmax (limEnv2_[0], limEnv2_[1]);
-			if (maxEnv1 > thresholdGain)
-				gr = juce::jmin (gr, thresholdGain / maxEnv1);
-			if (maxEnv2 > thresholdGain)
-				gr = juce::jmin (gr, thresholdGain / maxEnv2);
-
-			data[i] *= gr;
-			thresholdGain += thresholdStep;
-		}
+		limiterBank_.processGlobalMonoBuffer (data, numSamples, thresholdGainStart, thresholdGainEnd,
+		                                      TR::DSP::LimiterBank::ThresholdRamp::exclusiveEndDivision,
+		                                      TR::DSP::LimiterBank::FastMonoMode::dualLane);
 	}
 
 	// Post-prepare fade-in to suppress convolver/filter warmup transients
@@ -1069,7 +904,7 @@ private:
 	juce::AudioBuffer<float> tempBufferC;
 	juce::AudioBuffer<float> globalDryBuffer;  // For global dry/wet MIX
 	juce::AudioBuffer<float> loaderDryBuffer;  // For per-loader dry/wet MIX
-	juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::Lagrange3rd> globalDryDelayLine { 192000 };
+	juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::Lagrange3rd> globalDryDelayLine { 1 };
 	juce::SmoothedValue<float> smoothedGlobalDryDelay { 0.0f };
 	
 	// Debug / rate-limiting
